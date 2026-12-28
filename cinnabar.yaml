@@ -5,7 +5,7 @@ project:
 
 compiler: crucible
 
-default_target: example
+default_target: amalgam
 
 output-directory: .build
 
@@ -40,6 +40,3 @@ targets:
   amalgam:
     type: static
     entry: src/main.cb
-  example:
-    type: executable
-    entry: example/main.cb

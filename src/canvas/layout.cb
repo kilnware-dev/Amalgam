@@ -1,0 +1,33 @@
+import <std::math>;
+
+namespace amalgam {
+    export class length {
+        f32 pixels;
+        f32 fraction;
+
+        fn length() {}
+        fn length(f32 pixels, f32 fraction) : this.pixels = pixels, this.fraction = fraction {}
+        fn resolve(this, f32 extent) -> f32 { return this.pixels + this.fraction * extent; }
+    }
+
+    export class layout {
+        length x;
+        length y;
+        length width;
+        length height;
+
+        fn layout() : this.width = length(0, 1), this.height = length(0, 1) {}
+        fn layout(length x, length y, length width, length height)
+            : this.x = x, this.y = y, this.width = width, this.height = height {}
+
+        fn resolve(this, std::math::dim<f32, 2> extent) -> std::math::rect<f32> {
+            std::math::rect<f32> result;
+            result.position.x = this.x.resolve(extent.width);
+            result.position.y = this.y.resolve(extent.height);
+            result.size.width = this.width.resolve(extent.width);
+            result.size.height = this.height.resolve(extent.height);
+            return result;
+        }
+    }
+
+}

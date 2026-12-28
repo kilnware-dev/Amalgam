@@ -1,0 +1,10 @@
+include <std>;
+include <rutile>;
+
+include "canvas/layout.cb";
+include "canvas/canvas.cb";
+
+module amalgam {
+    import "canvas/layout.cb";
+    import "canvas/canvas.cb";
+}

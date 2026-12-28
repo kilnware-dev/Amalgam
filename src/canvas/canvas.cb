@@ -1,0 +1,78 @@
+import "layout.cb";
+
+import <std::math>;
+import <std::vector>;
+import <std::string>;
+import <std::hash_map>;
+import <std::span>;
+import <std::error>;
+
+namespace amalgam {
+    export class invalid_path {}
+    export class canvas {
+      public:
+        std::string contents;
+        std::hash_map<std::string, std::string> attributes;
+        layout desired;
+
+        fn canvas() {}
+
+        fn add(mut this) -> mut canvas& | std::allocation_failure | std::overflow {
+            return @this.children.emplace_back();
+        }
+
+        fn size(this) -> usize { return this.children.size(); }
+        fn at(this, usize index) -> canvas& | std::out_of_range {
+            return this.children.at(index);
+        }
+
+        fn geometry(this) -> std::math::rect<f32> { return this.resolved; }
+
+        fn resolve(mut this, std::math::rect<f32> bounds) {
+            this.resolved = bounds;
+            mut canvas* nodes = @this.children.data();
+            for (usize i = 0; i < this.children.size(); ++i) {
+                @nodes[i].resolve(nodes[i].desired.resolve(bounds.size));
+            }
+        }
+
+        fn set_event(mut this, (fn(canvas&, std::math::pos<f32, 2>, bool) -> bool)* handler) {
+            this.on_event = handler;
+        }
+
+        // The target path is an explicit sequence of child indices. Validate it
+        // before any handler runs; no persistent parent or child pointers.
+        fn dispatch(this, std::span<usize> path, std::math::pos<f32, 2> position) -> bool | invalid_path {
+            if (!this.valid_path(path, 0)) return invalid_path();
+            return this.route(path, 0, position);
+        }
+
+      private:
+        fn valid_path(this, std::span<usize>& path, usize depth) -> bool {
+            if (depth == path.size()) return true;
+            usize index = path.data()[depth];
+            if (index >= this.children.size()) return false;
+            return this.children.data()[index].valid_path(path, depth + 1);
+        }
+
+        fn invoke(this, std::math::pos<f32, 2> position, bool descending) -> bool {
+            if (this.on_event == nullptr) return false;
+            return this.on_event(this, position, descending);
+        }
+
+        fn route(this, std::span<usize>& path, usize depth, std::math::pos<f32, 2> position) -> bool {
+            if (this.invoke(position, true)) return true;
+            if (depth == path.size()) return false;
+            canvas& child = this.children.data()[path.data()[depth]];
+            std::math::pos<f32, 2> local;
+            local.x = position.x - child.resolved.position.x;
+            local.y = position.y - child.resolved.position.y;
+            if (child.route(path, depth + 1, local)) return true;
+            return this.invoke(position, false);
+        }
+
+        std::math::rect<f32> resolved;
+        std::vector<canvas> children;
+        (fn(canvas&, std::math::pos<f32, 2>, bool) -> bool)* on_event;
+    }
+}

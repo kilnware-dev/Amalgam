@@ -1,7 +1,11 @@
-
+include <amalgam>;
 include <std>;
-import <std>;
 
-fn main(i32 argc, char** argv) -> i32 {
-	return 1;
+import <amalgam>;
+import <std::span>;
+import <std::string_view>;
+
+// Application entry sketch. Amalgam supplies main; its threaded window
+// lifecycle and exact entry result are not implemented in this checkpoint.
+fn entry(std::span<std::string_view> arguments) -> void {
 }

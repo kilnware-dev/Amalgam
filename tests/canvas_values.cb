@@ -1,0 +1,105 @@
+include <std>;
+include <amalgam>;
+
+import <std::math>;
+import <std::error>;
+import <std::span>;
+import <std::string>;
+import <std::hash_map>;
+import <amalgam>;
+
+mut char[8] trace_ids;
+mut f32[8] trace_x;
+mut f32[8] trace_y;
+mut bool[8] trace_down;
+mut usize trace_count;
+mut char consume_id;
+mut bool only_ascent;
+
+fn receive(amalgam::canvas& node, std::math::pos<f32, 2> position, bool descending) -> bool {
+    char id = node.contents.data()[0];
+    usize i = trace_count;
+    trace_ids[i] = id;
+    trace_x[i] = position.x;
+    trace_y[i] = position.y;
+    trace_down[i] = descending;
+    trace_count = i + 1;
+    return id == consume_id && (!only_ascent || !descending);
+}
+
+fn close(f32 a, f32 b) -> bool { return a - b < 0.001 && b - a < 0.001; }
+
+export fn canvas_values_witness() -> i32 | std::allocation_failure | std::overflow {
+    amalgam::canvas root;
+    @root.contents.append("root") ?? void;
+    @root.set_event(&receive);
+    {
+        mut amalgam::canvas& panel = @root.add() ?? (mut amalgam::canvas&);
+        @panel.contents.append("panel") ?? void;
+        @panel.set_event(&receive);
+        panel.desired = amalgam::layout(amalgam::length(10, 0.25), amalgam::length(5, 0.1),
+                                        amalgam::length(-20, 1), amalgam::length(-10, 0.5));
+        mut amalgam::canvas& button = @panel.add() ?? (mut amalgam::canvas&);
+        @button.contents.append("button") ?? void;
+        @button.set_event(&receive);
+        button.desired = amalgam::layout(amalgam::length(3, 0.5), amalgam::length(2, 0.25),
+                                         amalgam::length(-4, 0.5), amalgam::length(10, 0));
+        std::string key;
+        std::string value;
+        @key.append("color") ?? void;
+        @value.append("red") ?? void;
+        @button.attributes.insert_or_assign($key, $value) ?? void;
+    }
+
+    // Force relocation of the direct child values after the borrowed references end.
+    for (usize i = 0; i < 32; ++i) {
+        mut amalgam::canvas& sibling = @root.add() ?? (mut amalgam::canvas&);
+        @sibling.contents.append("sibling") ?? void;
+    }
+    if (root.size() != 33) return 1;
+    amalgam::canvas& panel = root.at(0) ?? { case amalgam::canvas& value: yield value; default: return 2; };
+    if (panel.contents.size() != 5 || panel.size() != 1) return 3;
+    amalgam::canvas& button = panel.at(0) ?? { case amalgam::canvas& value: yield value; default: return 4; };
+    std::string_view key("color");
+    std::string& value = button.attributes.find(key) ?? { case std::string& found: yield found; case void: return 5; };
+    std::string_view color(value);
+    if (!color.equals("red")) return 6;
+
+    std::math::rect<f32> viewport;
+    viewport.size.width = 200;
+    viewport.size.height = 100;
+    @root.resolve(viewport);
+    std::math::rect<f32> pb = panel.geometry();
+    std::math::rect<f32> bb = button.geometry();
+    if (!close(pb.position.x, 60) || !close(pb.position.y, 15) || !close(pb.size.width, 180) || !close(pb.size.height, 40)) return 7;
+    if (!close(bb.position.x,93) || !close(bb.position.y,12) || !close(bb.size.width,86) || !close(bb.size.height,10)) return 8;
+
+    usize[2] indices;
+    std::span<usize> path(&indices[0], 2);
+    std::math::pos<f32, 2> position;
+    position.x = 160;
+    position.y = 30;
+    bool consumed = root.dispatch(path, position) ?? { case bool value: yield value; default: return 9; };
+    if (consumed || trace_count != 5) return 10;
+    if (trace_ids[0] != 'r' || trace_ids[1] != 'p' || trace_ids[2] != 'b' || trace_ids[3] != 'p' || trace_ids[4] != 'r') return 11;
+    if (!trace_down[0] || !trace_down[1] || !trace_down[2] || trace_down[3] || trace_down[4]) return 12;
+    if (!close(trace_x[0],160) || !close(trace_y[0],30) || !close(trace_x[1],100) || !close(trace_y[1],15)) return 13;
+    if (!close(trace_x[2],7) || !close(trace_y[2],3) || !close(trace_x[3],100) || !close(trace_y[4],30)) return 14;
+
+    trace_count = 0;
+    consume_id = 'b';
+    consumed = root.dispatch(path, position) ?? { case bool value: yield value; default: return 15; };
+    if (!consumed || trace_count != 3) return 16;
+    trace_count = 0;
+    consume_id = 'p';
+    only_ascent = true;
+    consumed = root.dispatch(path, position) ?? { case bool value: yield value; default: return 17; };
+    if (!consumed || trace_count != 4) return 18;
+
+    // Reject invalid paths before delivering any event.
+    trace_count = 0;
+    indices[1] = 100;
+    root.dispatch(path, position) ?? { case amalgam::invalid_path: yield; default: return 19; };
+    if (trace_count != 0) return 20;
+    return 0;
+}
