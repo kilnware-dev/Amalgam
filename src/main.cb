@@ -1,14 +1,30 @@
 include <std>;
 include <rutile>;
+include <rutile_ext_desktop>;
+include <rutile_ext_swapchain>;
 
 include "canvas/layout.cb";
 include "canvas/canvas.cb";
 
+include "window/state.cb";
+include "window/platform.cb";
+include "window/window.cb";
+
+include "lifecycle/entry.cb";
+include "lifecycle/arguments.cb";
+include "lifecycle/platform.cb";
+include "lifecycle/main.cb";
+
 meta if (concept { typename std::build::Tests; }) {
     include "canvas/checks.cb";
+    include "window/window_checks.cb";
+    include "lifecycle/arguments_checks.cb";
 }
 
 module amalgam {
     import "canvas/layout.cb";
     import "canvas/canvas.cb";
+    import "window/state.cb";
+    import "window/window.cb";
+    import "lifecycle/entry.cb";
 }

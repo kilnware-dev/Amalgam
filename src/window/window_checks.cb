@@ -1,0 +1,62 @@
+import "state.cb";
+import "window.cb";
+import "../canvas/canvas.cb";
+
+import <std::desktop>;
+import <std::error>;
+import <std::math>;
+import <std::string_view>;
+
+import <rutile>;
+import <rutile_ext_swapchain>;
+
+namespace amalgam::detail {
+    class window_check_failure {
+        i32 stage;
+        fn window_check_failure(i32 stage) : this.stage = stage {}
+    }
+
+    // No backend substitute: prove the invalid-handle and closed-service
+    // boundary independent of native graphics initialization. The real
+    // native window and desktop events are exercised by the application.
+    #["test"]
+    fn check_window_boundary() -> void ! window_check_failure {
+        window_handle invalid;
+        amalgam::root_canvas(invalid) ?? {
+            case invalid_window: yield;
+            default: raise window_check_failure(1);
+        };
+        amalgam::window_swapchain(invalid) ?? {
+            case invalid_window: yield;
+            default: raise window_check_failure(2);
+        };
+        amalgam::window_framebuffer_size(invalid) ?? {
+            case invalid_window: yield;
+            default: raise window_check_failure(3);
+        };
+        amalgam::window_should_close(invalid) ?? {
+            case invalid_window: yield;
+            default: raise window_check_failure(4);
+        };
+        amalgam::next_window_event(invalid) ?? {
+            case invalid_window: yield;
+            default: raise window_check_failure(5);
+        };
+
+        std::math::dim2 size;
+        size.width = 320;
+        size.height = 240;
+        amalgam::create_window(std::string_view("not initialized"), size) ?? {
+            case window_service_closed: yield;
+            default: raise window_check_failure(6);
+        };
+        amalgam::resize_window(invalid, size) ?? {
+            case window_service_closed: yield;
+            default: raise window_check_failure(7);
+        };
+        amalgam::destroy_window(invalid) ?? {
+            case window_service_closed: yield;
+            default: raise window_check_failure(8);
+        };
+    }
+}

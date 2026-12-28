@@ -2,6 +2,7 @@ import "layout.cb";
 
 import <rutile>;
 
+import <std::desktop>;
 import <std::math>;
 import <std::vector>;
 import <std::string>;
@@ -11,6 +12,39 @@ import <std::error>;
 
 namespace amalgam {
     export class invalid_path {}
+    export using canvas_event = std::desktop::pointer_move | std::desktop::pointer_button | std::desktop::pointer_scroll | std::desktop::key_event | std::desktop::text_event;
+
+    fn translate_event(canvas_event event, std::math::pos2 offset) -> canvas_event {
+        event ?? {
+            case std::desktop::pointer_move value: {
+                value.position.x = value.position.x - offset.x;
+                value.position.y = value.position.y - offset.y;
+                return value;
+            }
+            case std::desktop::pointer_button value: {
+                value.position.x = value.position.x - offset.x;
+                value.position.y = value.position.y - offset.y;
+                return value;
+            }
+            case std::desktop::pointer_scroll value: {
+                value.position.x = value.position.x - offset.x;
+                value.position.y = value.position.y - offset.y;
+                return value;
+            }
+            case std::desktop::key_event value: return value;
+            case std::desktop::text_event value: return value;
+        };
+    }
+
+    fn event_position(canvas_event event) -> std::math::pos2 | void {
+        event ?? {
+            case std::desktop::pointer_move value: return value.position;
+            case std::desktop::pointer_button value: return value.position;
+            case std::desktop::pointer_scroll value: return value.position;
+            default: return;
+        };
+    }
+
     export class canvas {
       public:
         std::string contents;
@@ -23,9 +57,17 @@ namespace amalgam {
             return @this.children.emplace_back();
         }
 
+        fn add(mut this, canvas$ child) -> void | std::allocation_failure | std::overflow {
+            return @this.children.push_back($child);
+        }
+
         fn size(this) -> usize { return this.children.size(); }
         fn at(this, usize index) -> canvas& | std::out_of_range {
             return this.children.at(index);
+        }
+
+        fn at(mut this, usize index) -> mut canvas& | std::out_of_range {
+            return @this.children.at(index);
         }
 
         fn geometry(this) -> std::math::rect { return this.resolved; }
@@ -48,18 +90,44 @@ namespace amalgam {
             this.draw_at(command_buffer, origin);
         }
 
-        fn set_event(mut this, (fn(canvas&, std::math::pos2, bool) -> bool)* handler) {
+        fn set_event(mut this, (fn(canvas&, canvas_event, bool) -> bool)* handler) {
             this.on_event = handler;
         }
 
         // The target path is an explicit sequence of child indices. Validate it
         // before any handler runs; no persistent parent or child pointers.
-        fn dispatch(this, std::span<usize> path, std::math::pos2 position) -> bool | invalid_path {
+        fn dispatch(this, std::span<usize> path, canvas_event event) -> bool | invalid_path {
             if (!this.valid_path(path, 0)) return invalid_path();
-            return this.route(path, 0, position);
+            return this.route(path, 0, event);
+        }
+
+        // Positional events choose the topmost hit child (last drawn first).
+        // Non-positional events reach the root unless the application supplies
+        // an explicit focus path through the other dispatch overload.
+        fn dispatch(this, canvas_event event) -> bool {
+            return event_position(event) ?? {
+                case std::math::pos2 position: yield this.hit_route(event, position);
+                case void: yield this.invoke(event, true);
+            };
         }
 
       private:
+        fn hit_route(this, canvas_event event, std::math::pos2 position) -> bool {
+            if (this.invoke(event, true)) return true;
+            usize index = this.children.size();
+            while (index > 0) {
+                --index;
+                canvas& child = this.children.data()[index];
+                if (!child.resolved.contains(position)) continue;
+                std::math::pos2 local;
+                local.x = position.x - child.resolved.position.x;
+                local.y = position.y - child.resolved.position.y;
+                if (child.hit_route(translate_event(event, child.resolved.position), local)) return true;
+                return this.invoke(event, false);
+            }
+            return false;
+        }
+
         fn draw_at(this, rt::command_buffer command_buffer, std::math::pos2 parent_origin) {
             std::math::rect target = this.resolved;
             target.position.x = target.position.x + parent_origin.x;
@@ -77,25 +145,23 @@ namespace amalgam {
             return this.children.data()[index].valid_path(path, depth + 1);
         }
 
-        fn invoke(this, std::math::pos2 position, bool descending) -> bool {
+        fn invoke(this, canvas_event event, bool descending) -> bool {
             if (this.on_event == nullptr) return false;
-            return this.on_event(this, position, descending);
+            return this.on_event(this, event, descending);
         }
 
-        fn route(this, std::span<usize>& path, usize depth, std::math::pos2 position) -> bool {
-            if (this.invoke(position, true)) return true;
+        fn route(this, std::span<usize>& path, usize depth, canvas_event event) -> bool {
+            if (this.invoke(event, true)) return true;
             if (depth == path.size()) return false;
             canvas& child = this.children.data()[path.data()[depth]];
-            std::math::pos2 local;
-            local.x = position.x - child.resolved.position.x;
-            local.y = position.y - child.resolved.position.y;
+            canvas_event local = translate_event(event, child.resolved.position);
             if (child.route(path, depth + 1, local)) return true;
-            return this.invoke(position, false);
+            return this.invoke(event, false);
         }
 
         std::math::rect resolved;
         std::vector<canvas> children;
-        (fn(canvas&, std::math::pos2, bool) -> bool)* on_event;
+        (fn(canvas&, canvas_event, bool) -> bool)* on_event;
         (fn(canvas&, rt::command_buffer, std::math::rect) -> void)* on_draw;
     }
 }

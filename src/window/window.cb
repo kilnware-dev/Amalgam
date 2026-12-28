@@ -1,0 +1,106 @@
+import "platform.cb";
+import "state.cb";
+import "../canvas/canvas.cb";
+
+import <std::desktop>;
+import <std::error>;
+import <std::math>;
+import <std::string_view>;
+
+import <rutile>;
+import <rutile_ext_swapchain>;
+
+namespace amalgam {
+    export fn create_window(std::string_view title, std::math::dim2 size)
+        -> window_handle | std::desktop::invalid_dimensions | std::desktop::not_initialized
+        | std::desktop::creation_failed | window_service_closed | swapchain_operation_failed
+        | std::allocation_failure | std::overflow {
+        amalgam::detail::window_request request;
+        request.operation = amalgam::detail::window_operation::create;
+        request.title = title;
+        request.size = size;
+        amalgam::detail::submit_request(@request);
+
+        if (request.result == amalgam::detail::request_result::success) return request.handle;
+        if (request.result == amalgam::detail::request_result::invalid_dimensions) return std::desktop::invalid_dimensions();
+        if (request.result == amalgam::detail::request_result::not_initialized) return std::desktop::not_initialized();
+        if (request.result == amalgam::detail::request_result::allocation_failure) {
+            return std::allocation_failure(request.allocation_size, request.allocation_alignment);
+        }
+        if (request.result == amalgam::detail::request_result::overflow) return std::overflow(request.overflow_amount);
+        if (request.result == amalgam::detail::request_result::creation_failure) {
+            return std::desktop::creation_failed(request.native_error);
+        }
+        if (request.result == amalgam::detail::request_result::swapchain_failure) {
+            swapchain_operation_failed failure;
+            failure.code = request.graphics_error;
+            return failure;
+        }
+        return window_service_closed();
+    }
+
+    // The returned root is borrowed until destroy_window. Application
+    // update/render threads coordinate shared access to their own canvas tree.
+    export fn root_canvas(window_handle handle) -> mut canvas& | invalid_window {
+        return amalgam::detail::read_root(handle);
+    }
+
+    // The actual Rutile handle: no Amalgam graphics proxy. Application code
+    // controls acquire, resize, recording, submissions and presentation.
+    export fn window_swapchain(window_handle handle) -> rt::swapchain | invalid_window {
+        return amalgam::detail::read_swapchain(handle);
+    }
+
+    export fn window_framebuffer_size(window_handle handle) -> std::math::dim2 | invalid_window {
+        return amalgam::detail::read_framebuffer(handle);
+    }
+
+    export fn window_should_close(window_handle handle) -> bool | invalid_window {
+        return amalgam::detail::read_close(handle);
+    }
+
+    // Desktop supplies the native typed events. The application owns routing
+    // through the canvas tree, and consumes each event once.
+    export fn next_window_event(window_handle handle) -> std::desktop::pointer_move | std::desktop::pointer_button
+        | std::desktop::pointer_scroll | std::desktop::key_event | std::desktop::text_event
+        | void | invalid_window | std::allocation_failure | std::overflow {
+        return amalgam::detail::read_input(handle);
+    }
+
+    export fn resize_window(window_handle handle, std::math::dim2 size)
+        -> void | std::desktop::invalid_dimensions | invalid_window | window_service_closed | std::desktop::resize_failed {
+        amalgam::detail::window_request request;
+        request.operation = amalgam::detail::window_operation::resize;
+        request.handle = handle;
+        request.size = size;
+        amalgam::detail::submit_request(@request);
+
+        if (request.result == amalgam::detail::request_result::success) return;
+        if (request.result == amalgam::detail::request_result::invalid_window) return invalid_window();
+        if (request.result == amalgam::detail::request_result::invalid_dimensions) return std::desktop::invalid_dimensions();
+        if (request.result == amalgam::detail::request_result::resize_failure) {
+            return std::desktop::resize_failed(request.native_error);
+        }
+        return window_service_closed();
+    }
+
+    export fn destroy_window(window_handle handle) -> void
+        | invalid_window | window_service_closed | swapchain_operation_failed | std::desktop::destroy_failed {
+        amalgam::detail::window_request request;
+        request.operation = amalgam::detail::window_operation::destroy;
+        request.handle = handle;
+        amalgam::detail::submit_request(@request);
+
+        if (request.result == amalgam::detail::request_result::success) return;
+        if (request.result == amalgam::detail::request_result::invalid_window) return invalid_window();
+        if (request.result == amalgam::detail::request_result::swapchain_failure) {
+            swapchain_operation_failed failure;
+            failure.code = request.graphics_error;
+            return failure;
+        }
+        if (request.result == amalgam::detail::request_result::destroy_failure) {
+            return std::desktop::destroy_failed(request.native_error);
+        }
+        return window_service_closed();
+    }
+}

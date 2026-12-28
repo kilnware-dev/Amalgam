@@ -1,0 +1,121 @@
+import <std::string_view>;
+import <std::io>;
+import <std::error>;
+import <std::desktop>;
+
+import <rutile>;
+import <rutile_ext_swapchain>;
+import <rutile_ext_desktop>;
+
+import "../window/platform.cb";
+
+namespace amalgam::detail {
+    export class backend_load_failed {}
+    export class backend_initialization_failed {}
+    export class presentation_extension_failed {}
+
+    export fn report_error(std::string_view message) {
+        // This is the final diagnostic boundary. Output failure cannot be
+        // recovered here and never turns a failed launch into success.
+        std::println_text(std::err, message) ?? {
+            case void: yield;
+            case std::io::write_failure: yield;
+        };
+    }
+
+    // Only the platform thread owns this scope. Application GPU work and
+    // worker threads must be complete before stopping the window service.
+    export class platform_session {
+      public:
+        fn platform_session() {}
+        delete fn platform_session(platform_session& other);
+        delete fn platform_session(platform_session$ other);
+
+        fn ~platform_session() {
+            discard @this.stop();
+        }
+
+        fn start(mut this, std::string_view backend)
+            ! std::desktop::module_handle_failed | std::desktop::class_registration_failed |
+              std::desktop::dpi_configuration_failed | std::desktop::desktop_thread_mismatch |
+              backend_load_failed | backend_initialization_failed | presentation_extension_failed {
+            std::desktop::init() ?? {
+                case void: yield;
+                default failure: raise $failure;
+            };
+            this.desktop_started = true;
+
+            // parse_arguments only supplies a zero-terminated view: either a
+            // literal, a whole argument, or a suffix of an argument.
+            if (rt::LoadDevelopment(backend.data()) != rt_error::success) {
+                report_error(backend);
+                raise backend_load_failed();
+            }
+            this.backend_loaded = true;
+
+            char*[1] features;
+            features[0] = "RT_FEATURE_PRESENTATION";
+            rt::Init(&features[0], 1);
+            if (rt::Error() != rt_error::success) {
+                report_error(rt::ErrorMessage());
+                raise backend_initialization_failed();
+            }
+            this.backend_initialized = true;
+
+            if (!rt::rtLoad_EXT_SWAPCHAIN() || !rt::rtLoad_EXT_DESKTOP())
+                raise presentation_extension_failed();
+
+            begin_windows();
+            this.windows_started = true;
+        }
+
+        fn stop(mut this) -> bool {
+            if (this.windows_started) {
+                this.windows_started = false;
+                if (!end_windows()) {
+                    report_error("Failed to release a window swapchain");
+                    this.backend_initialized = false;
+                    this.backend_loaded = false;
+                    this.desktop_started = false;
+                    return false;
+                }
+            }
+            if (this.backend_initialized) {
+                rt::Exit();
+                this.backend_initialized = false;
+                if (rt::Error() != rt_error::success) {
+                    // A live resource can keep backend state alive. Do not
+                    // unload its code or terminate its native presentation
+                    // library behind its back. This is a fatal error boundary.
+                    report_error(rt::ErrorMessage());
+                    this.backend_loaded = false;
+                    this.desktop_started = false;
+                    return false;
+                }
+            }
+            if (this.backend_loaded) {
+                rt::rtUnload_EXT_DESKTOP();
+                discard rt::rtUnload_EXT_SWAPCHAIN();
+                rt::Unload();
+                this.backend_loaded = false;
+            }
+            if (this.desktop_started) {
+                this.desktop_started = false;
+                std::desktop::shutdown() ?? {
+                    case void: yield;
+                    case std::desktop::shutdown_failed: {
+                        report_error("Native desktop shutdown failed");
+                        return false;
+                    }
+                };
+            }
+            return true;
+        }
+
+      private:
+        bool desktop_started;
+        bool backend_loaded;
+        bool backend_initialized;
+        bool windows_started;
+    }
+}

@@ -5,7 +5,7 @@ project:
 
 compiler: crucible
 
-default_target: amalgam
+default_target: example
 
 output-directory: .build
 
@@ -41,7 +41,16 @@ providers:
   - type: directory
     path: ../libs
 
+frontends:
+  .c: cl
+
+interface-generators:
+  .rtsl: rtslc
+
 targets:
   amalgam:
     type: static
     entry: src/main.cb
+  example:
+    type: executable
+    entry: example/main.cb

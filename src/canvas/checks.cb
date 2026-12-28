@@ -2,6 +2,7 @@ import "canvas.cb";
 import "layout.cb";
 
 import <rutile>;
+import <std::desktop>;
 import <std::math>;
 import <std::error>;
 import <std::span>;
@@ -12,6 +13,8 @@ mut char[8] trace_ids;
 mut f32[8] trace_x;
 mut f32[8] trace_y;
 mut bool[8] trace_down;
+mut i32[8] trace_kind;
+mut i32[8] trace_code;
 mut usize trace_count;
 mut char consume_id;
 mut bool only_ascent;
@@ -21,18 +24,41 @@ mut usize draw_count;
 mut bool wrong_buffer;
 
 fn record_draw(amalgam::canvas& node, rt::command_buffer commands, std::math::rect bounds) {
-    if (commands != nullptr) wrong_buffer = true;
+    if (commands != nullptr || draw_count == 8) {
+        wrong_buffer = true;
+        return;
+    }
     draw_ids[draw_count] = node.contents.data()[0];
     draw_bounds[draw_count] = bounds;
     ++draw_count;
 }
 
-fn receive(amalgam::canvas& node, std::math::pos2 position, bool descending) -> bool {
+fn receive(amalgam::canvas& node, amalgam::canvas_event event, bool descending) -> bool {
     char id = node.contents.data()[0];
     usize i = trace_count;
+    if (i == 8) return true;
     trace_ids[i] = id;
-    trace_x[i] = position.x;
-    trace_y[i] = position.y;
+    event ?? {
+        case std::desktop::pointer_move value: {
+            trace_x[i] = value.position.x;
+            trace_y[i] = value.position.y;
+            trace_kind[i] = 1;
+            yield;
+        }
+        case std::desktop::pointer_button value: {
+            trace_x[i] = value.position.x;
+            trace_y[i] = value.position.y;
+            trace_kind[i] = 2;
+            trace_code[i] = value.button;
+            yield;
+        }
+        case std::desktop::key_event value: {
+            trace_kind[i] = 3;
+            trace_code[i] = value.key;
+            yield;
+        }
+        default: yield;
+    };
     trace_down[i] = descending;
     trace_count = i + 1;
     return id == consume_id && (!only_ascent || !descending);
@@ -69,8 +95,23 @@ fn canvas_values_witness() -> i32 | std::allocation_failure | std::overflow {
     for (usize i = 0; i < 32; ++i) {
         mut amalgam::canvas& sibling = @root.add() ?? (mut amalgam::canvas&);
         @sibling.contents.append("sibling") ?? void;
+        sibling.desired.width = amalgam::length(0, 0);
+        sibling.desired.height = amalgam::length(0, 0);
     }
-    if (root.size() != 33) return 1;
+    // Declarative construction can also transfer a complete canvas value.
+    {
+        amalgam::canvas value;
+        @value.contents.append("owned") ?? void;
+        value.desired.width = amalgam::length(0, 0);
+        value.desired.height = amalgam::length(0, 0);
+        @root.add($value) ?? void;
+    }
+    if (root.size() != 34) return 1;
+    {
+        mut amalgam::canvas& editable = @root.at(0) ?? { case mut amalgam::canvas& value: yield value; case std::out_of_range: return 31; };
+        editable.desired.width = amalgam::length(-20, 1);
+    }
+
     amalgam::canvas& panel = root.at(0) ?? { case amalgam::canvas& value: yield value; default: return 2; };
     if (panel.contents.size() != 5 || panel.size() != 1) return 3;
     amalgam::canvas& button = panel.at(0) ?? { case amalgam::canvas& value: yield value; default: return 4; };
@@ -98,10 +139,11 @@ fn canvas_values_witness() -> i32 | std::allocation_failure | std::overflow {
 
     usize[2] indices;
     std::span<usize> path(&indices[0], 2);
-    std::math::pos2 position;
-    position.x = 160;
-    position.y = 30;
-    bool consumed = root.dispatch(path, position) ?? { case bool value: yield value; default: return 9; };
+    std::desktop::pointer_move position;
+    position.position.x = 160;
+    position.position.y = 30;
+    amalgam::canvas_event actual = position;
+    bool consumed = root.dispatch(path, actual) ?? { case bool value: yield value; default: return 9; };
     if (consumed || trace_count != 5) return 10;
     if (trace_ids[0] != 'r' || trace_ids[1] != 'p' || trace_ids[2] != 'b' || trace_ids[3] != 'p' || trace_ids[4] != 'r') return 11;
     if (!trace_down[0] || !trace_down[1] || !trace_down[2] || trace_down[3] || trace_down[4]) return 12;
@@ -110,19 +152,44 @@ fn canvas_values_witness() -> i32 | std::allocation_failure | std::overflow {
 
     trace_count = 0;
     consume_id = 'b';
-    consumed = root.dispatch(path, position) ?? { case bool value: yield value; default: return 15; };
+    consumed = root.dispatch(path, actual) ?? { case bool value: yield value; default: return 15; };
     if (!consumed || trace_count != 3) return 16;
     trace_count = 0;
     consume_id = 'p';
     only_ascent = true;
-    consumed = root.dispatch(path, position) ?? { case bool value: yield value; default: return 17; };
+    consumed = root.dispatch(path, actual) ?? { case bool value: yield value; default: return 17; };
     if (!consumed || trace_count != 4) return 18;
 
     // Reject invalid paths before delivering any event.
     trace_count = 0;
     indices[1] = 100;
-    root.dispatch(path, position) ?? { case amalgam::invalid_path: yield; default: return 19; };
+    root.dispatch(path, actual) ?? { case amalgam::invalid_path: yield; default: return 19; };
     if (trace_count != 0) return 20;
+
+    indices[1] = 0;
+    consume_id = (char)0;
+    only_ascent = false;
+    trace_count = 0;
+    std::desktop::pointer_button click;
+    click.position = position.position;
+    click.button = 4;
+    click.action = std::desktop::input_action::press;
+    amalgam::canvas_event click_event = click;
+    consumed = root.dispatch(path, click_event) ?? { case bool value: yield value; default: return 25; };
+    if (consumed || trace_count != 5 || trace_kind[2] != 2 || trace_code[2] != 4) return 26;
+    if (!close(trace_x[2],7) || !close(trace_y[2],3)) return 27;
+
+    trace_count = 0;
+    std::desktop::key_event key_input;
+    key_input.key = 65;
+    amalgam::canvas_event key_event = key_input;
+    consumed = root.dispatch(path, key_event) ?? { case bool value: yield value; default: return 28; };
+    if (consumed || trace_count != 5 || trace_kind[2] != 3 || trace_code[2] != 65) return 29;
+
+    // Zero-sized siblings are not hit targets; the nested button is the topmost hit.
+    trace_count = 0;
+    consumed = root.dispatch(click_event);
+    if (consumed || trace_count != 5 || trace_ids[2] != 'b' || !close(trace_x[2],7)) return 30;
     return 0;
 }
 

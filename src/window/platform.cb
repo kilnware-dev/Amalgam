@@ -1,0 +1,428 @@
+import "state.cb";
+import "../canvas/canvas.cb";
+
+import <std::atomic>;
+import <std::chrono>;
+import <std::desktop>;
+import <std::error>;
+import <std::limits>;
+import <std::math>;
+import <std::memory>;
+import <std::string_view>;
+import <std::thread>;
+
+import <rutile>;
+import <rutile_ext_swapchain>;
+import <rutile_ext_desktop>;
+
+namespace amalgam::detail {
+    meta const i128 platform_failure_backoff_nanoseconds = 10000000;
+
+    // Each entry owns both its platform window and its root canvas directly.
+    // Stable registry storage preserves a borrowed root when other windows
+    // are added or removed.
+    class window_state {
+        fn window_state(std::string_view title, std::math::dim2 size)
+            ! std::desktop::invalid_dimensions | std::desktop::not_initialized
+            | std::desktop::creation_failed | std::allocation_failure | std::overflow
+            : this.native = std::desktop::window(title, size) {}
+
+        delete fn window_state(window_state& other);
+        delete fn window_state(window_state$ other);
+
+        fn retire(mut this) -> void | swapchain_operation_failed | std::desktop::destroy_failed {
+            rt::ClearError();
+            rt::Swapchain::Destroy(this.swapchain);
+            if (rt::Error() != rt_error::success) {
+                swapchain_operation_failed failure;
+                failure.code = rt::Error();
+                return failure;
+            }
+            this.swapchain = nullptr;
+
+            @this.native.destroy() ?? {
+                case void: return;
+                case std::desktop::destroy_failed failure: return failure;
+            };
+        }
+
+        window_handle handle;
+        std::desktop::window native;
+        canvas root;
+        rt::swapchain swapchain;
+        mut window_state* next;
+        bool closing;
+        bool platform_closed;
+    }
+
+    // The registry lock protects list membership and resource access, not
+    // GPU work. Desktop internally synchronizes its window snapshots/events.
+    class guard {
+        fn guard(mut u32& flag) : this.flag = &flag {
+            while (std::atomic::exchange<u32>(@flag, 1, std::atomic::order::acquire) != 0) {
+                std::atomic::wait<u32>(flag, 1, std::atomic::order::relaxed);
+            }
+        }
+
+        delete fn guard(guard& other);
+        delete fn guard(guard$ other);
+
+        fn ~guard() {
+            mut u32& flag = *this.flag;
+            std::atomic::store<u32>(@flag, 0, std::atomic::order::release);
+            std::atomic::notify_one(flag);
+        }
+
+        mut u32* flag;
+    }
+
+    mut u32 registry_lock;
+    mut window_state* windows;
+    mut u64 next_window_id = 1;
+
+    fn find_window(window_handle handle) -> mut window_state* {
+        mut window_state* state = windows;
+        while (state != nullptr) {
+            if (state->handle.id == handle.id) return state;
+            state = state->next;
+        }
+        return nullptr;
+    }
+
+    fn insert_window(mut std::unique<window_state>& owned) {
+        guard locked(@registry_lock);
+        mut window_state* state = @owned.get();
+        state->next = windows;
+        windows = @owned.release();
+    }
+
+    fn remove_window(mut window_state* state) {
+        guard locked(@registry_lock);
+        if (windows == state) {
+            windows = state->next;
+        } else {
+            mut window_state* prior = windows;
+            while (prior->next != state) prior = prior->next;
+            prior->next = state->next;
+        }
+    }
+
+    // Stack-owned request lives until completion is published through the
+    // static completion flag. The title is borrowed for this synchronous
+    // request; native desktop copies it when constructing the window.
+    export enum class window_operation : u08 {
+        create,
+        resize,
+        destroy
+    }
+
+    export enum class request_result : u08 {
+        success,
+        invalid_window,
+        invalid_dimensions,
+        not_initialized,
+        allocation_failure,
+        overflow,
+        creation_failure,
+        resize_failure,
+        destroy_failure,
+        swapchain_failure,
+        closed
+    }
+
+    export class window_request {
+        window_operation operation;
+        window_handle handle;
+        std::string_view title;
+        std::math::dim2 size;
+        request_result result;
+        usize allocation_size;
+        usize allocation_alignment;
+        i128 overflow_amount;
+        u32 native_error;
+        rt_error graphics_error;
+    }
+
+    mut u32 request_gate;
+    mut u32 request_pending;
+    mut u32 request_complete;
+    mut u32 running;
+    mut u32 platform_thread;
+    mut window_request* pending_request;
+
+    // The native window remains retained if the backend cannot retire its
+    // partially bound swapchain. Never destroy a live surface underneath it.
+    fn abandon_window(mut std::unique<window_state>& owned) {
+        mut window_state* state = @owned.get();
+        @state->retire() ?? {
+            case void: yield;
+            default:
+                state->closing = true;
+                insert_window(@owned);
+                yield;
+        };
+    }
+
+    fn create_native(mut window_request& request) {
+        if (next_window_id == u64::max) {
+            request.result = request_result::overflow;
+            request.overflow_amount = (i128)next_window_id + 1;
+            return;
+        }
+
+        var owned = std::unique<window_state>::make(request.title, request.size) ?? {
+            case std::unique<window_state> value: yield $value;
+            case std::desktop::invalid_dimensions:
+                request.result = request_result::invalid_dimensions;
+                return;
+            case std::desktop::not_initialized:
+                request.result = request_result::not_initialized;
+                return;
+            case std::desktop::creation_failed failure:
+                request.native_error = failure.code;
+                request.result = request_result::creation_failure;
+                return;
+            case std::allocation_failure failure:
+                request.allocation_size = failure.amount;
+                request.allocation_alignment = failure.alignment;
+                request.result = request_result::allocation_failure;
+                return;
+            case std::overflow failure:
+                request.overflow_amount = failure.amount;
+                request.result = request_result::overflow;
+                return;
+        };
+
+        mut window_state* state = @owned.get();
+        state->handle.id = next_window_id;
+        ++next_window_id;
+        state->swapchain = rt::Swapchain::Create();
+        if (state->swapchain == nullptr || rt::Error() != rt_error::success) {
+            request.graphics_error = rt::Error();
+            request.result = request_result::swapchain_failure;
+            abandon_window(@owned);
+            return;
+        }
+
+        std::math::dim2 framebuffer = state->native.framebuffer_size();
+        rtSwapchainBindDesktop(state->swapchain, state->native.native_handle(),
+            (u32)framebuffer.width, (u32)framebuffer.height);
+        if (rt::Error() != rt_error::success) {
+            request.graphics_error = rt::Error();
+            request.result = request_result::swapchain_failure;
+            abandon_window(@owned);
+            return;
+        }
+
+        request.handle = state->handle;
+        insert_window(@owned);
+        request.result = request_result::success;
+    }
+
+    fn resize_native(mut window_request& request) {
+        mut window_state* state = nullptr;
+        {
+            guard locked(@registry_lock);
+            state = find_window(request.handle);
+            if (state == nullptr || state->closing) {
+                request.result = request_result::invalid_window;
+                return;
+            }
+        }
+
+        // Surface resize is a platform request. The renderer owns the actual
+        // Rutile swapchain resize after observing the framebuffer extent.
+        @state->native.resize(request.size) ?? {
+            case void:
+                request.result = request_result::success;
+                yield;
+            case std::desktop::invalid_dimensions:
+                request.result = request_result::invalid_dimensions;
+                yield;
+            case std::desktop::resize_failed failure:
+                request.native_error = failure.code;
+                request.result = request_result::resize_failure;
+                yield;
+        };
+    }
+
+    fn destroy_native(mut window_request& request) {
+        mut window_state* state = nullptr;
+        bool was_closing;
+        {
+            guard locked(@registry_lock);
+            state = find_window(request.handle);
+            if (state == nullptr) {
+                request.result = request_result::invalid_window;
+                return;
+            }
+            was_closing = state->closing;
+            state->closing = true;
+        }
+
+        // Once destruction starts, no new borrow may be formed. Rutile's
+        // retirement contract rejects outstanding recorded references.
+        @state->retire() ?? {
+            case void: yield;
+            case swapchain_operation_failed failure:
+                request.graphics_error = failure.code;
+                request.result = request_result::swapchain_failure;
+                guard locked(@registry_lock);
+                state->closing = was_closing;
+                return;
+            case std::desktop::destroy_failed failure:
+                request.native_error = failure.code;
+                request.result = request_result::destroy_failure;
+                return;
+        };
+
+        remove_window(state);
+        std::unique<window_state> owner(state);
+        request.result = request_result::success;
+    }
+
+    fn execute_request(mut window_request& request) {
+        if (request.operation == window_operation::create) {
+            create_native(@request);
+        } else if (request.operation == window_operation::resize) {
+            resize_native(@request);
+        } else {
+            destroy_native(@request);
+        }
+    }
+
+    export fn submit_request(mut window_request& request) {
+        if (std::atomic::load<u32>(running, std::atomic::order::acquire) == 0) {
+            request.result = request_result::closed;
+            return;
+        }
+        if (std::this_thread::current_thread_id() == platform_thread) {
+            execute_request(@request);
+            return;
+        }
+
+        guard writer(@request_gate);
+        if (std::atomic::load<u32>(running, std::atomic::order::acquire) == 0) {
+            request.result = request_result::closed;
+            return;
+        }
+
+        std::atomic::store<u32>(@request_complete, 0, std::atomic::order::relaxed);
+        pending_request = &request;
+        std::atomic::store<u32>(@request_pending, 1, std::atomic::order::release);
+        // Desktop's bounded blocking wait also services a request if the
+        // platform fails to post an empty event.
+        discard std::desktop::wake_events();
+        std::atomic::wait<u32>(request_complete, 0, std::atomic::order::acquire);
+    }
+
+    export fn begin_windows() {
+        platform_thread = std::this_thread::current_thread_id();
+        std::atomic::store<u32>(@running, 1, std::atomic::order::release);
+    }
+
+    export fn process_windows() {
+        if (std::atomic::load<u32>(request_pending, std::atomic::order::acquire) != 0) {
+            mut window_request* request = pending_request;
+            if (std::atomic::load<u32>(running, std::atomic::order::acquire) != 0) {
+                execute_request(@*request);
+            } else {
+                request->result = request_result::closed;
+            }
+
+            pending_request = nullptr;
+            std::atomic::store<u32>(@request_pending, 0, std::atomic::order::release);
+            std::atomic::store<u32>(@request_complete, 1, std::atomic::order::release);
+            std::atomic::notify_one(request_complete);
+        }
+    }
+
+    export fn wait_windows() -> bool {
+        if (std::atomic::load<u32>(running, std::atomic::order::acquire) == 0) {
+            // Exceptional platform failure: avoid a hot loop while the
+            // application observes closure and joins its own worker threads.
+            std::this_thread::sleep_for(std::duration(platform_failure_backoff_nanoseconds));
+            return false;
+        }
+        std::desktop::wait_events() ?? {
+            case void: return true;
+            case std::desktop::event_wait_failed: yield;
+        };
+
+        std::atomic::store<u32>(@running, 0, std::atomic::order::release);
+        guard locked(@registry_lock);
+        mut window_state* state = windows;
+        while (state != nullptr) {
+            state->platform_closed = true;
+            state = state->next;
+        }
+        return false;
+    }
+
+    export fn wake_windows() {
+        discard std::desktop::wake_events();
+    }
+
+    // Only the platform thread calls after application threads have joined.
+    export fn end_windows() -> bool {
+        std::atomic::store<u32>(@running, 0, std::atomic::order::release);
+        bool success = true;
+        mut window_state* state = windows;
+        while (state != nullptr) {
+            mut window_state* next = state->next;
+            window_request request;
+            request.handle = state->handle;
+            destroy_native(@request);
+            if (request.result != request_result::success) success = false;
+            state = next;
+        }
+        return success;
+    }
+
+    export fn read_root(window_handle handle) -> mut canvas& | invalid_window {
+        guard locked(@registry_lock);
+        mut window_state* state = find_window(handle);
+        if (state == nullptr || state->closing) return invalid_window();
+        return @state->root;
+    }
+
+    export fn read_swapchain(window_handle handle) -> rt::swapchain | invalid_window {
+        guard locked(@registry_lock);
+        mut window_state* state = find_window(handle);
+        if (state == nullptr || state->closing) return invalid_window();
+        return state->swapchain;
+    }
+
+    export fn read_framebuffer(window_handle handle) -> std::math::dim2 | invalid_window {
+        guard locked(@registry_lock);
+        mut window_state* state = find_window(handle);
+        if (state == nullptr || state->closing) return invalid_window();
+        return state->native.framebuffer_size();
+    }
+
+    export fn read_close(window_handle handle) -> bool | invalid_window {
+        guard locked(@registry_lock);
+        mut window_state* state = find_window(handle);
+        if (state == nullptr || state->closing) return invalid_window();
+        return state->platform_closed || state->native.should_close();
+    }
+
+    export fn read_input(window_handle handle) -> std::desktop::pointer_move | std::desktop::pointer_button
+        | std::desktop::pointer_scroll | std::desktop::key_event | std::desktop::text_event
+        | void | invalid_window | std::allocation_failure | std::overflow {
+        guard locked(@registry_lock);
+        mut window_state* state = find_window(handle);
+        if (state == nullptr || state->closing) return invalid_window();
+
+        @state->native.next_event() ?? {
+            case std::desktop::pointer_move event: return event;
+            case std::desktop::pointer_button event: return event;
+            case std::desktop::pointer_scroll event: return event;
+            case std::desktop::key_event event: return event;
+            case std::desktop::text_event event: return event;
+            case void: return;
+            case std::allocation_failure failure: return failure;
+            case std::overflow failure: return failure;
+        };
+    }
+}

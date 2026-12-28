@@ -1,11 +1,336 @@
 include <amalgam>;
 include <std>;
+include <rutile>;
+include <rutile_ext_swapchain>;
+include "shader.rtsl";
 
 import <amalgam>;
+import <std::bytes>;
+import <std::chrono>;
+import <std::cli>;
+import <std::error>;
+import <std::desktop>;
+import <std::math>;
 import <std::span>;
-import <std::string_view>;
+import <std::string>;
+import <std::thread>;
+import <rutile>;
+import <rutile_ext_swapchain>;
+import "shader.rtsl";
 
-// Application entry sketch. Amalgam supplies main; its threaded window
-// lifecycle and exact entry result are not implemented in this checkpoint.
-fn entry(std::span<std::string_view> arguments) -> void {
+// The application defines the scene and its resources, not the platform
+// lifecycle. This is native Rutile rendering, including its embedded shader.
+class triangle_resources {
+    rt::program program;
+    rt::buffer vertices;
+    rt::queue queue;
+    rt::command_buffer commands;
+    rt::location binding;
+    rt_buffer_range range;
+
+    delete fn triangle_resources(triangle_resources& other);
+    delete fn triangle_resources(triangle_resources$ other);
+    fn triangle_resources() {}
+
+    fn ~triangle_resources() {
+        rt::CommandBuffer::Destroy(this.commands);
+        rt::Queue::Destroy(this.queue);
+        rt::Program::Destroy(this.program);
+        rt::Buffer::Destroy(this.vertices);
+    }
+}
+
+mut rt::program scene_program;
+mut rt::buffer scene_vertices;
+mut rt::location scene_binding;
+mut rt_buffer_range scene_range;
+mut bool draw_failed;
+mut bool scene_visible = true;
+
+fn require_render() ! std::error | std::allocation_failure | std::overflow {
+    if (rt::Error() != rt_error::success)
+        raise std::error(std::string_view(rt::ErrorMessage()));
+}
+
+template<typename T>
+fn shader_byte_count(T& data) -> usize { return #sizeof(T); }
+
+fn prepare(mut triangle_resources& resources) ! var {
+    Point[3] vertex_data;
+    vertex_data[0].position[0] = 0.0;
+    vertex_data[0].position[1] = -0.65;
+    vertex_data[0].color[0] = 1.0;
+    vertex_data[1].position[0] = 0.65;
+    vertex_data[1].position[1] = 0.65;
+    vertex_data[1].color[1] = 1.0;
+    vertex_data[2].position[0] = -0.65;
+    vertex_data[2].position[1] = 0.65;
+    vertex_data[2].color[2] = 1.0;
+
+    __rtsl_layout_Point shader_layout = Point::__rtsl_layout();
+    rt_vertex_attribute[Point::__rtsl_attribute_count] attributes;
+    if (shader_layout.count != Point::__rtsl_attribute_count)
+        raise std::error("Invalid shader layout");
+    for (usize index = 0; index < shader_layout.count; ++index) {
+        if (!rt_vertex_attribute_from_shader(shader_layout.attributes[index].name,
+                shader_layout.attributes[index].offset, shader_layout.attributes[index].components,
+                shader_layout.attributes[index].scalar_kind, shader_layout.attributes[index].location_span,
+                __rtsl_scalar_f32, @attributes[index]))
+            raise std::error("Invalid shader attribute");
+    }
+
+    rt_vertex_input input;
+    input.attributes = &attributes[0];
+    input.attribute_count = Point::__rtsl_attribute_count;
+    input.stride = shader_layout.stride;
+    input.rate = rt_vertex_rate::vertex;
+
+    rt_vertex_layout layout;
+    layout.inputs = &input;
+    layout.input_count = 1;
+
+    resources.program = rt::Program::Create();
+    require_render();
+    rt::Program::SetSource(resources.program, "main", &bytes[0], shader_byte_count(bytes));
+    require_render();
+    rt::Program::SetLayout(resources.program, &layout);
+    require_render();
+    rt::Program::SetRasterState(resources.program, rt_cull_mode::none, rt_front_face::ccw, rt_fill_mode::solid);
+    require_render();
+    rt::Program::Finalize(resources.program);
+    require_render();
+    resources.binding = rt::Program::InputLocation(resources.program, &attributes[0],
+                                                    Point::__rtsl_attribute_count);
+    require_render();
+
+    resources.range.offset = 0;
+    resources.range.size = #sizeof(Point[3]);
+    resources.vertices = rt::Buffer::Create();
+    require_render();
+    rt::Buffer::SetStorage(resources.vertices, rt_memory_type::host_memory, resources.range.size);
+    require_render();
+    mut u08* mapped = rt::Buffer::Map(resources.vertices, resources.range);
+    require_render();
+    if (mapped == nullptr) raise std::error("Failed to map vertex buffer");
+    std::bytes::copy(mapped, &vertex_data[0], resources.range.size);
+    rt::Buffer::Unmap(resources.vertices);
+    require_render();
+
+    resources.queue = rt::Queue::Create(rt_queue_capability::graphics);
+    require_render();
+    resources.commands = rt::CommandBuffer::Create();
+    require_render();
+}
+
+fn draw_scene(amalgam::canvas& node, rt::command_buffer commands, std::math::rect bounds) {
+    if (!scene_visible) return;
+    if (bounds.size.width <= 0 || bounds.size.height <= 0) return;
+    if (draw_failed) return;
+
+    rt::CommandBuffer::SetViewport(commands, (usize)bounds.position.x, (usize)bounds.position.y,
+        (usize)bounds.size.width, (usize)bounds.size.height, 0.0, 1.0);
+    if (rt::Error() != rt_error::success) {
+        draw_failed = true;
+        return;
+    }
+    rt::CommandBuffer::SetScissor(commands, (usize)bounds.position.x, (usize)bounds.position.y,
+        (usize)bounds.size.width, (usize)bounds.size.height);
+    if (rt::Error() != rt_error::success) {
+        draw_failed = true;
+        return;
+    }
+    rt::CommandBuffer::UseProgram(commands, scene_program);
+    if (rt::Error() != rt_error::success) {
+        draw_failed = true;
+        return;
+    }
+    rt::CommandBuffer::SetVertexBuffer(commands, scene_binding, scene_vertices, scene_range);
+    if (rt::Error() != rt_error::success) {
+        draw_failed = true;
+        return;
+    }
+    rt::CommandBuffer::Draw(commands, 3, 0);
+    if (rt::Error() != rt_error::success) draw_failed = true;
+}
+
+fn scene_event(amalgam::canvas& node, amalgam::canvas_event event, bool descending) -> bool {
+    if (!descending) return false;
+
+    event ?? {
+        case std::desktop::pointer_button button: {
+            if (button.action == std::desktop::input_action::press) {
+                scene_visible = !scene_visible;
+                return true;
+            }
+            yield;
+        }
+        default: yield;
+    };
+    return false;
+}
+
+fn route_input(amalgam::window_handle window, amalgam::canvas& root) ! var {
+    while (true) {
+        amalgam::next_window_event(window) ?? {
+            case void: return;
+            case std::desktop::pointer_move value: {
+                amalgam::canvas_event event = value;
+                discard root.dispatch(event);
+                yield;
+            }
+            case std::desktop::pointer_button value: {
+                amalgam::canvas_event event = value;
+                discard root.dispatch(event);
+                yield;
+            }
+            case std::desktop::pointer_scroll value: {
+                amalgam::canvas_event event = value;
+                discard root.dispatch(event);
+                yield;
+            }
+            case std::desktop::key_event value: {
+                amalgam::canvas_event event = value;
+                discard root.dispatch(event);
+                yield;
+            }
+            case std::desktop::text_event value: {
+                amalgam::canvas_event event = value;
+                discard root.dispatch(event);
+                yield;
+            }
+            case std::allocation_failure failure: raise failure;
+            case std::overflow failure: raise failure;
+            case amalgam::invalid_window: raise std::error("Window was destroyed");
+        };
+    }
+}
+
+fn render_window(amalgam::window_handle window, bool once) ! var {
+    mut amalgam::canvas& root = amalgam::root_canvas(window) ?? {
+        case mut amalgam::canvas& value: yield value;
+        case amalgam::invalid_window: raise std::error("Window root unavailable");
+    };
+    rt::swapchain swapchain = amalgam::window_swapchain(window) ?? {
+        case rt::swapchain value: yield value;
+        case amalgam::invalid_window: raise std::error("Window swapchain unavailable");
+    };
+    mut std::string& content = root.contents;
+    std::string_view title = "Amalgam scene";
+    @content.assign(title.data(), title.size()) ?? {
+        case void: yield;
+        case std::allocation_failure failure: raise failure;
+        case std::overflow failure: raise failure;
+    };
+    mut amalgam::canvas& child = @root.add() ?? {
+        case mut amalgam::canvas& value: yield value;
+        case std::allocation_failure failure: raise failure;
+        case std::overflow failure: raise failure;
+    };
+    @child.set_draw(&draw_scene);
+    @child.set_event(&scene_event);
+    child.desired = amalgam::layout(amalgam::length(24, 0), amalgam::length(24, 0),
+        amalgam::length(-48, 1), amalgam::length(-48, 1));
+
+    triangle_resources resources;
+    prepare(@resources);
+    scene_program = resources.program;
+    scene_vertices = resources.vertices;
+    scene_binding = resources.binding;
+    scene_range = resources.range;
+    std::math::dim2 last_size;
+    while (true) {
+        bool closed = amalgam::window_should_close(window) ?? {
+            case bool value: yield value;
+            case amalgam::invalid_window: raise std::error("Window was destroyed");
+        };
+        if (closed) break;
+        route_input(window, root);
+        std::math::dim2 size = amalgam::window_framebuffer_size(window) ?? {
+            case std::math::dim2 value: yield value;
+            case amalgam::invalid_window: raise std::error("Window was destroyed");
+        };
+        if (size.width <= 0 || size.height <= 0) {
+            std::this_thread::sleep_for(std::duration(10000000));
+            continue;
+        }
+        if (size.width != last_size.width || size.height != last_size.height) {
+            rt::Swapchain::Resize(swapchain, (u32)size.width, (u32)size.height);
+            require_render();
+            std::math::rect bounds;
+            bounds.size = size;
+            @root.resolve(bounds);
+            last_size = size;
+        }
+        var image = rt::Swapchain::Acquire(swapchain);
+        require_render();
+        if (image.framebuffer == nullptr) {
+            last_size = std::math::dim2();
+            continue;
+        }
+
+        // All commands belong to this frame, including those from canvases.
+        rt::CommandBuffer::Begin(resources.commands, rt_command_buffer_mode::command_buffer_primary);
+        require_render();
+        rt::CommandBuffer::BeginRendering(resources.commands, image.framebuffer);
+        require_render();
+        rt::CommandBuffer::ClearColor(resources.commands, nullptr, 0.08, 0.15, 0.25, 1.0);
+        require_render();
+        rt::CommandBuffer::Clear(resources.commands, rt_clear_flag::color);
+        require_render();
+        draw_failed = false;
+        root.draw(resources.commands);
+        if (draw_failed) require_render();
+        rt::CommandBuffer::EndRendering(resources.commands);
+        require_render();
+        rt::CommandBuffer::End(resources.commands);
+        require_render();
+
+        rt::timepoint rendered = rt::Queue::Submit(resources.queue, resources.commands);
+        require_render();
+        rt::Swapchain::Present(swapchain, rendered);
+        bool presented = rt::Error() == rt_error::success;
+
+        // Only this submission is waited before reusing its recording buffer.
+        rt::Timepoint::Wait(rendered);
+        require_render();
+        if (!presented) raise std::error("Presentation failed");
+        if (once) break;
+    }
+}
+
+fn run(std::span<std::string_view> arguments) ! var {
+    std::cli::command<std::cli::flag<bool, "--once", "once">> options(arguments) ?? {
+        case std::cli::unknown_option: raise std::error("Unknown option");
+        case std::cli::duplicate_option: raise std::error("Duplicate option");
+        case std::cli::duplicate_descriptor: raise std::error("Duplicate CLI descriptor");
+        case std::cli::missing_argument: raise std::error("Missing argument");
+        case std::cli::unexpected_argument: raise std::error("Unexpected argument");
+        default failure: raise $failure;
+    };
+    std::math::dim2 size;
+    size.width = 960;
+    size.height = 640;
+    amalgam::window_handle window = amalgam::create_window("Amalgam", size) ?? {
+        case amalgam::window_handle value: yield value;
+        case std::allocation_failure failure: raise failure;
+        case std::overflow failure: raise failure;
+        default: raise std::error("Unable to create the Amalgam window");
+    };
+    render_window(window, options.once);
+    amalgam::destroy_window(window) ?? {
+        case void: yield;
+        default: raise std::error("Unable to destroy the Amalgam window");
+    };
+}
+
+namespace amalgam {
+    extern fn entry(std::span<std::string_view> arguments)
+        -> void | std::error | std::allocation_failure | std::overflow {
+        run(arguments) ?? {
+            case void: yield;
+            case std::error failure: return $failure;
+            case std::allocation_failure failure: return failure;
+            case std::overflow failure: return failure;
+        };
+    }
 }

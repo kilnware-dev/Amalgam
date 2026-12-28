@@ -1,0 +1,13 @@
+import <rutile>;
+
+namespace amalgam {
+    export class window_handle {
+        u64 id;
+    }
+
+    export class invalid_window {}
+    export class window_service_closed {}
+    export class swapchain_operation_failed {
+        rt_error code;
+    }
+}
