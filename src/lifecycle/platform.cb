@@ -1,15 +1,15 @@
 import <std::string_view>;
 import <std::io>;
 import <std::error>;
+import <std::desktop>;
 
 import <rutile>;
 import <rutile_ext_swapchain>;
-import <rutile_ext_glfw>;
+import <rutile_ext_desktop>;
 
 import "../window/platform.cb";
 
 namespace amalgam::detail {
-    export class glfw_initialization_failed {}
     export class backend_load_failed {}
     export class backend_initialization_failed {}
     export class presentation_extension_failed {}
@@ -36,10 +36,14 @@ namespace amalgam::detail {
         }
 
         fn start(mut this, std::string_view backend)
-            ! glfw_initialization_failed | backend_load_failed |
-              backend_initialization_failed | presentation_extension_failed {
-            if (glfwInit() == 0) raise glfw_initialization_failed();
-            this.glfw_started = true;
+            ! std::desktop::module_handle_failed | std::desktop::class_registration_failed |
+              std::desktop::dpi_configuration_failed | std::desktop::desktop_thread_mismatch |
+              backend_load_failed | backend_initialization_failed | presentation_extension_failed {
+            std::desktop::init() ?? {
+                case void: yield;
+                default failure: raise $failure;
+            };
+            this.desktop_started = true;
 
             // parse_arguments only supplies a zero-terminated view: either a
             // literal, a whole argument, or a suffix of an argument.
@@ -58,7 +62,7 @@ namespace amalgam::detail {
             }
             this.backend_initialized = true;
 
-            if (!rt::rtLoad_EXT_SWAPCHAIN() || !rt::rtLoad_EXT_GLFW() || !rtInit_EXT_GLFW(&getGlfwProc))
+            if (!rt::rtLoad_EXT_SWAPCHAIN() || !rt::rtLoad_EXT_DESKTOP())
                 raise presentation_extension_failed();
 
             begin_windows();
@@ -72,7 +76,7 @@ namespace amalgam::detail {
                     report_error("Failed to release a window swapchain");
                     this.backend_initialized = false;
                     this.backend_loaded = false;
-                    this.glfw_started = false;
+                    this.desktop_started = false;
                     return false;
                 }
             }
@@ -85,25 +89,31 @@ namespace amalgam::detail {
                     // library behind its back. This is a fatal error boundary.
                     report_error(rt::ErrorMessage());
                     this.backend_loaded = false;
-                    this.glfw_started = false;
+                    this.desktop_started = false;
                     return false;
                 }
             }
             if (this.backend_loaded) {
-                rt::rtUnload_EXT_GLFW();
+                rt::rtUnload_EXT_DESKTOP();
                 discard rt::rtUnload_EXT_SWAPCHAIN();
                 rt::Unload();
                 this.backend_loaded = false;
             }
-            if (this.glfw_started) {
-                glfwTerminate();
-                this.glfw_started = false;
+            if (this.desktop_started) {
+                this.desktop_started = false;
+                std::desktop::shutdown() ?? {
+                    case void: yield;
+                    case std::desktop::shutdown_failed: {
+                        report_error("Native desktop shutdown failed");
+                        return false;
+                    }
+                };
             }
             return true;
         }
 
       private:
-        bool glfw_started;
+        bool desktop_started;
         bool backend_loaded;
         bool backend_initialized;
         bool windows_started;

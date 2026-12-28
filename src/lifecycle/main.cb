@@ -4,6 +4,7 @@ import <std::vector>;
 import <std::thread>;
 import <std::atomic>;
 import <std::error>;
+import <std::desktop>;
 
 import "entry.cb";
 import "arguments.cb";
@@ -50,7 +51,7 @@ namespace amalgam::detail {
             finish_application(arguments);
         });
 
-        // GLFW's empty posted event is queued if completion or a request
+        // The desktop's posted wake event is queued if completion or a request
         // arrives between the acquire-load and wait call. The platform wait
         // also has bounded lost-wake insurance and reports native failures.
         bool platform_failed = false;
@@ -92,8 +93,20 @@ fn main(i32 argc, char** argv) -> i32 {
             amalgam::detail::report_error("--graphics may only be specified once");
             return 1;
         }
-        case amalgam::detail::glfw_initialization_failed: {
-            amalgam::detail::report_error("GLFW initialization failed");
+        case std::desktop::module_handle_failed: {
+            amalgam::detail::report_error("Failed to obtain the native application module");
+            return 1;
+        }
+        case std::desktop::class_registration_failed: {
+            amalgam::detail::report_error("Native desktop window class registration failed");
+            return 1;
+        }
+        case std::desktop::dpi_configuration_failed: {
+            amalgam::detail::report_error("Native desktop DPI setup failed");
+            return 1;
+        }
+        case std::desktop::desktop_thread_mismatch: {
+            amalgam::detail::report_error("Native desktop already belongs to another thread");
             return 1;
         }
         case amalgam::detail::backend_load_failed: {
