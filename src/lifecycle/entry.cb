@@ -1,0 +1,14 @@
+import <std::span>;
+import <std::string_view>;
+import <std::error>;
+
+namespace amalgam {
+    // Applications supply this native Cinnabar symbol. The argument views
+    // remain valid until entry returns; element zero is the program name.
+    // Entry runs on an application thread, not the native platform thread.
+    // Before returning, join any application-owned worker or render threads
+    // and finish their specific GPU submissions. No user thread may keep
+    // accessing Amalgam windows after entry returns.
+    export extern fn entry(std::span<std::string_view> arguments)
+        -> void | std::error | std::allocation_failure | std::overflow;
+}

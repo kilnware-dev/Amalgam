@@ -1,0 +1,44 @@
+import <std::string_view>;
+import <std::vector>;
+import <std::error>;
+
+namespace amalgam::detail {
+    export class missing_graphics_backend {}
+    export class duplicate_graphics_backend {}
+
+    // Keep application arguments and the executable name in their original
+    // order, except the engine's optional graphics-backend override.
+    export fn parse_arguments(i32 argc, char** argv,
+            mut std::vector<std::string_view>& arguments,
+            mut std::string_view& backend)
+        ! std::allocation_failure | std::overflow |
+          missing_graphics_backend | duplicate_graphics_backend {
+        bool used_graphics = false;
+        bool options = true;
+        for (i32 index = 0; index < argc; ++index) {
+            std::string_view argument = argv[index];
+            if (index != 0 && options) {
+                if (argument == "--") {
+                    options = false;
+                } else if (argument == "--graphics" || argument.starts_with("--graphics=")) {
+                    if (used_graphics) raise duplicate_graphics_backend();
+                    used_graphics = true;
+                    if (argument == "--graphics") {
+                        ++index;
+                        if (index >= argc) raise missing_graphics_backend();
+                        backend = std::string_view(argv[index]);
+                    } else {
+                        // The remaining suffix still ends at argv's zero byte.
+                        backend = std::string_view(argument.data() + 11, argument.size() - 11);
+                    }
+                    if (backend.empty()) raise missing_graphics_backend();
+                    continue;
+                }
+            }
+            @arguments.push_back(argument) ?? {
+                case void: yield;
+                default failure: raise $failure;
+            };
+        }
+    }
+}

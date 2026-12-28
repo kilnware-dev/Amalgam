@@ -1,0 +1,64 @@
+import <std::vector>;
+import <std::string_view>;
+import <std::error>;
+
+import "arguments.cb";
+
+namespace amalgam::detail {
+    class argument_contract_failure {}
+
+    #["test"]
+    fn engine_backend_override() ! argument_contract_failure | var {
+        char*[7] native;
+        native[0] = "amalgam-app";
+        native[1] = "--graphics=custom_backend";
+        native[2] = "--user-option";
+        native[3] = "payload";
+        native[4] = "--";
+        native[5] = "--graphics";
+        native[6] = "application-value";
+        std::vector<std::string_view> arguments;
+        std::string_view backend = "rt_vulkan";
+        parse_arguments(7, &native[0], @arguments, @backend);
+        if (!(backend == "custom_backend") || arguments.size() != 6)
+            raise argument_contract_failure();
+        if (!(arguments.data()[0] == "amalgam-app") || !(arguments.data()[1] == "--user-option") ||
+            !(arguments.data()[2] == "payload") || !(arguments.data()[3] == "--") ||
+            !(arguments.data()[4] == "--graphics") || !(arguments.data()[5] == "application-value"))
+            raise argument_contract_failure();
+    }
+
+    #["test"]
+    fn engine_backend_errors() ! argument_contract_failure | var {
+        char*[3] native;
+        native[0] = "amalgam-app";
+        native[1] = "--graphics";
+        native[2] = "custom_backend";
+        std::vector<std::string_view> arguments;
+        std::string_view backend = "rt_vulkan";
+        parse_arguments(3, &native[0], @arguments, @backend);
+        if (!(backend == "custom_backend") || arguments.size() != 1)
+            raise argument_contract_failure();
+
+        @arguments.clear();
+        native[2] = "";
+        bool rejected = false;
+        parse_arguments(3, &native[0], @arguments, @backend) ?? {
+            case missing_graphics_backend: { rejected = true; yield; }
+            raise default failure: raise $failure;
+            case void: yield;
+        };
+        if (!rejected) raise argument_contract_failure();
+
+        @arguments.clear();
+        native[1] = "--graphics=first";
+        native[2] = "--graphics=second";
+        rejected = false;
+        parse_arguments(3, &native[0], @arguments, @backend) ?? {
+            case duplicate_graphics_backend: { rejected = true; yield; }
+            raise default failure: raise $failure;
+            case void: yield;
+        };
+        if (!rejected) raise argument_contract_failure();
+    }
+}
