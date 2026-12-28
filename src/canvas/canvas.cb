@@ -1,0 +1,125 @@
+import "layout.cb";
+import <std::memory>;
+import <std::vector>;
+import <std::error>;
+import <std::limits>;
+
+namespace amalgam {
+    export class invalid_child {}
+
+    // Pointer event positions are local to the current node. For this prototype,
+    // crossing a layout boundary is a translation; general transforms are future work.
+    export class pointer_event {
+        f32 x;
+        f32 y;
+
+        fn pointer_event(f32 x, f32 y) : this.x = x, this.y = y {}
+    }
+
+    export using event_handler = (fn(mut void*, pointer_event, bool) -> bool)*;
+    export using draw_handler = (fn(mut void*, rectangle) -> void)*;
+
+    export class canvas {
+      public:
+        fn create() -> std::unique<canvas> | std::allocation_failure {
+            mut canvas* storage = (mut canvas*)(std::malloc(#sizeof(canvas), #alignof(canvas)) ?? mut void*);
+            discard new canvas() @ (storage);
+            return std::unique<canvas>(storage);
+        }
+
+        delete fn canvas(canvas& other);
+
+        // The parent takes ownership on success only. Existing node addresses do not change.
+        fn append(mut this, mut std::unique<canvas>& child) -> void | invalid_child | std::allocation_failure | std::overflow {
+            mut canvas* candidate = @child.get();
+            if (candidate == nullptr || candidate->parent != nullptr) return invalid_child();
+            mut canvas* ancestor = &this;
+            while (ancestor != nullptr) {
+                if (ancestor == candidate) return invalid_child();
+                ancestor = ancestor->parent;
+            }
+            usize count = this.children.size();
+            if (count == usize::max) return std::overflow((i128)count);
+            @this.children.reserve(count + 1) ?? void;
+            @this.children.push_back($child) ?? void;
+            candidate->parent = &this;
+        }
+
+        fn parent_node(auto this) -> auto(this) canvas* { return this.parent; }
+        fn child_count(this) -> usize { return this.children.size(); }
+
+        fn child_at(this, usize index) -> canvas* {
+            if (index >= this.children.size()) return nullptr;
+            return this.children.data()[index].get();
+        }
+
+        fn set_layout(mut this, layout value) { this.desired = value; }
+        fn bounds(this) -> rectangle { return this.resolved; }
+
+        fn set_data(mut this, mut void* data) { this.user_data = data; }
+        fn set_event_handler(mut this, event_handler handler) { this.on_event = handler; }
+        fn set_draw_handler(mut this, draw_handler handler) { this.on_draw = handler; }
+
+        // The application supplies the root extent; children resolve against their parent.
+        fn resolve_layout(mut this, f32 width, f32 height) {
+            this.resolved = rectangle(0, 0, width, height);
+            @this.resolve_children();
+        }
+
+        // This is a traversal callback, not a graphics API or an engine-owned render loop.
+        fn draw(this) {
+            if (this.on_draw != nullptr) {
+                this.on_draw(this.user_data, rectangle(0, 0, this.resolved.width, this.resolved.height));
+            }
+            for (usize i = 0; i < this.children.size(); ++i) {
+                this.children.data()[i].get()->draw();
+            }
+        }
+
+        // Explicit target routing keeps hit-testing policy separate. Visit the target once,
+        // descend through ancestors first, and bubble back only if not consumed.
+        fn dispatch(mut this, mut canvas* target, pointer_event event) -> bool | invalid_child {
+            if (target == nullptr) return invalid_child();
+            mut canvas* node = target;
+            while (node != nullptr && node != &this) node = node->parent;
+            if (node == nullptr) return invalid_child();
+            return @this.route(target, event);
+        }
+
+      private:
+        fn canvas() {}
+
+        fn resolve_children(mut this) {
+            mut std::unique<canvas>* nodes = @this.children.data();
+            for (usize i = 0; i < this.children.size(); ++i) {
+                mut canvas* child = @nodes[i].get();
+                child->resolved = child->desired.resolve(this.resolved.width, this.resolved.height);
+                @child->resolve_children();
+            }
+        }
+
+        fn invoke(mut this, pointer_event event, bool descending) -> bool {
+            if (this.on_event == nullptr) return false;
+            return this.on_event(this.user_data, event, descending);
+        }
+
+        fn route(mut this, mut canvas* target, pointer_event event) -> bool {
+            if (@this.invoke(event, true)) return true;
+            if (target == &this) return false;
+
+            mut canvas* child = target;
+            while (child->parent != &this) child = child->parent;
+            pointer_event local(event.x - child->resolved.x, event.y - child->resolved.y);
+            if (@child->route(target, local)) return true;
+            return @this.invoke(event, false);
+        }
+
+        layout desired;
+        rectangle resolved;
+        mut canvas* parent;
+        std::vector<std::unique<canvas>> children;
+        mut void* user_data;
+        event_handler on_event;
+        draw_handler on_draw;
+    }
+}
