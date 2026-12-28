@@ -51,14 +51,21 @@ namespace amalgam::detail {
         });
 
         // GLFW's empty posted event is queued if completion or a request
-        // arrives between the acquire-load and wait call. No busy waits.
+        // arrives between the acquire-load and wait call. The platform wait
+        // also has bounded lost-wake insurance and reports native failures.
+        bool platform_failed = false;
         while (std::atomic::load<u32>(entry_finished, std::atomic::order::acquire) == 0) {
             process_windows();
-            if (std::atomic::load<u32>(entry_finished, std::atomic::order::acquire) == 0)
-                wait_windows();
+            if (std::atomic::load<u32>(entry_finished, std::atomic::order::acquire) == 0) {
+                if (!wait_windows() && !platform_failed) {
+                    report_error("Native window event wait failed");
+                    platform_failed = true;
+                }
+            }
         }
         @worker.join();
         process_windows();
+        if (platform_failed) return 1;
         return entry_status;
     }
 
