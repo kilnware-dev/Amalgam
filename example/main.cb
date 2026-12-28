@@ -5,6 +5,7 @@ include <rutile_ext_swapchain>;
 include "shader.rtsl";
 
 import <amalgam>;
+import <std::atomic>;
 import <std::bytes>;
 import <std::chrono>;
 import <std::cli>;
@@ -46,6 +47,28 @@ mut rt::location scene_binding;
 mut rt_buffer_range scene_range;
 mut bool draw_failed;
 mut bool scene_visible = true;
+mut u32 canvas_lock;
+mut u32 rendering_finished;
+class render_complete {}
+using render_result = render_complete | std::error | std::allocation_failure | std::overflow;
+mut render_result renderer_outcome = render_complete();
+
+// Only the canvas data is protected. No GPU wait or submission is performed
+// while this guard is held.
+class canvas_access {
+    fn canvas_access() {
+        while (std::atomic::exchange<u32>(@canvas_lock, 1, std::atomic::order::acquire) != 0)
+            std::atomic::wait<u32>(canvas_lock, 1, std::atomic::order::relaxed);
+    }
+
+    delete fn canvas_access(canvas_access& other);
+    delete fn canvas_access(canvas_access$ other);
+
+    fn ~canvas_access() {
+        std::atomic::store<u32>(@canvas_lock, 0, std::atomic::order::release);
+        std::atomic::notify_one(canvas_lock);
+    }
+}
 
 fn require_render() ! std::error | std::allocation_failure | std::overflow {
     if (rt::Error() != rt_error::success)
@@ -174,33 +197,39 @@ fn scene_event(amalgam::canvas& node, amalgam::canvas_event event, bool descendi
     return false;
 }
 
+fn dispatch_input(amalgam::canvas& root, amalgam::canvas_event event) {
+    canvas_access access;
+    discard root.dispatch(event);
+}
+
 fn route_input(amalgam::window_handle window, amalgam::canvas& root) ! var {
-    while (true) {
+    // Limit each update batch so continuous input cannot starve the renderer.
+    for (usize index = 0; index < 64; ++index) {
         amalgam::next_window_event(window) ?? {
             case void: return;
             case std::desktop::pointer_move value: {
                 amalgam::canvas_event event = value;
-                discard root.dispatch(event);
+                dispatch_input(root, event);
                 yield;
             }
             case std::desktop::pointer_button value: {
                 amalgam::canvas_event event = value;
-                discard root.dispatch(event);
+                dispatch_input(root, event);
                 yield;
             }
             case std::desktop::pointer_scroll value: {
                 amalgam::canvas_event event = value;
-                discard root.dispatch(event);
+                dispatch_input(root, event);
                 yield;
             }
             case std::desktop::key_event value: {
                 amalgam::canvas_event event = value;
-                discard root.dispatch(event);
+                dispatch_input(root, event);
                 yield;
             }
             case std::desktop::text_event value: {
                 amalgam::canvas_event event = value;
-                discard root.dispatch(event);
+                dispatch_input(root, event);
                 yield;
             }
             case std::allocation_failure failure: raise failure;
@@ -210,15 +239,7 @@ fn route_input(amalgam::window_handle window, amalgam::canvas& root) ! var {
     }
 }
 
-fn render_window(amalgam::window_handle window, bool once) ! var {
-    mut amalgam::canvas& root = amalgam::root_canvas(window) ?? {
-        case mut amalgam::canvas& value: yield value;
-        case amalgam::invalid_window: raise std::error("Window root unavailable");
-    };
-    rt::swapchain swapchain = amalgam::window_swapchain(window) ?? {
-        case rt::swapchain value: yield value;
-        case amalgam::invalid_window: raise std::error("Window swapchain unavailable");
-    };
+fn configure_canvas(mut amalgam::canvas& root) ! var {
     mut std::string& content = root.contents;
     std::string_view title = "Amalgam scene";
     @content.assign(title.data(), title.size()) ?? {
@@ -235,7 +256,17 @@ fn render_window(amalgam::window_handle window, bool once) ! var {
     @child.set_event(&scene_event);
     child.desired = amalgam::layout(amalgam::length(24, 0), amalgam::length(24, 0),
         amalgam::length(-48, 1), amalgam::length(-48, 1));
+}
 
+fn render_window(amalgam::window_handle window, bool once, std::stop_token& stop) ! var {
+    mut amalgam::canvas& root = amalgam::root_canvas(window) ?? {
+        case mut amalgam::canvas& value: yield value;
+        case amalgam::invalid_window: raise std::error("Window root unavailable");
+    };
+    rt::swapchain swapchain = amalgam::window_swapchain(window) ?? {
+        case rt::swapchain value: yield value;
+        case amalgam::invalid_window: raise std::error("Window swapchain unavailable");
+    };
     triangle_resources resources;
     prepare(@resources);
     scene_program = resources.program;
@@ -243,13 +274,12 @@ fn render_window(amalgam::window_handle window, bool once) ! var {
     scene_binding = resources.binding;
     scene_range = resources.range;
     std::math::dim2 last_size;
-    while (true) {
+    while (!stop.stop_requested()) {
         bool closed = amalgam::window_should_close(window) ?? {
             case bool value: yield value;
             case amalgam::invalid_window: raise std::error("Window was destroyed");
         };
         if (closed) break;
-        route_input(window, root);
         std::math::dim2 size = amalgam::window_framebuffer_size(window) ?? {
             case std::math::dim2 value: yield value;
             case amalgam::invalid_window: raise std::error("Window was destroyed");
@@ -261,9 +291,12 @@ fn render_window(amalgam::window_handle window, bool once) ! var {
         if (size.width != last_size.width || size.height != last_size.height) {
             rt::Swapchain::Resize(swapchain, (u32)size.width, (u32)size.height);
             require_render();
-            std::math::rect bounds;
-            bounds.size = size;
-            @root.resolve(bounds);
+            {
+                canvas_access access;
+                std::math::rect bounds;
+                bounds.size = size;
+                @root.resolve(bounds);
+            }
             last_size = size;
         }
         var image = rt::Swapchain::Acquire(swapchain);
@@ -282,8 +315,11 @@ fn render_window(amalgam::window_handle window, bool once) ! var {
         require_render();
         rt::CommandBuffer::Clear(resources.commands, rt_clear_flag::color);
         require_render();
-        draw_failed = false;
-        root.draw(resources.commands);
+        {
+            canvas_access access;
+            draw_failed = false;
+            root.draw(resources.commands);
+        }
         if (draw_failed) require_render();
         rt::CommandBuffer::EndRendering(resources.commands);
         require_render();
@@ -301,6 +337,25 @@ fn render_window(amalgam::window_handle window, bool once) ! var {
         if (!presented) raise std::error("Presentation failed");
         if (once) break;
     }
+}
+
+fn render_worker(amalgam::window_handle window, bool once, std::stop_token& token) {
+    render_window(window, once, token) ?? {
+        case void: yield;
+        case std::error failure: {
+            renderer_outcome = $failure;
+            yield;
+        }
+        case std::allocation_failure failure: {
+            renderer_outcome = failure;
+            yield;
+        }
+        case std::overflow failure: {
+            renderer_outcome = failure;
+            yield;
+        }
+    };
+    std::atomic::store<u32>(@rendering_finished, 1, std::atomic::order::release);
 }
 
 fn run(std::span<std::string_view> arguments) ! var {
@@ -321,7 +376,34 @@ fn run(std::span<std::string_view> arguments) ! var {
         case std::overflow failure: raise failure;
         default: raise std::error("Unable to create the Amalgam window");
     };
-    render_window(window, options.once);
+    mut amalgam::canvas& root = amalgam::root_canvas(window) ?? {
+        case mut amalgam::canvas& value: yield value;
+        case amalgam::invalid_window: raise std::error("Window root unavailable");
+    };
+    configure_canvas(@root);
+
+    // Input stays on Amalgam's platform thread. This entry thread updates
+    // the canvas, and the application explicitly owns its rendering worker.
+    bool once = options.once;
+    std::thread renderer([window, once](std::stop_token token) {
+        render_worker(window, once, token);
+    }) ?? {
+        case std::resource_exhausted: raise std::error("Unable to create rendering thread");
+        case std::permission_denied: raise std::error("Rendering thread permission denied");
+        default failure: raise $failure;
+    };
+
+    while (std::atomic::load<u32>(rendering_finished, std::atomic::order::acquire) == 0) {
+        route_input(window, root);
+        std::this_thread::sleep_for(std::duration(10000000));
+    }
+    @renderer.join();
+    $renderer_outcome ?? {
+        case render_complete: yield;
+        case std::error failure: raise $failure;
+        case std::allocation_failure failure: raise failure;
+        case std::overflow failure: raise failure;
+    };
     amalgam::destroy_window(window) ?? {
         case void: yield;
         default: raise std::error("Unable to destroy the Amalgam window");
