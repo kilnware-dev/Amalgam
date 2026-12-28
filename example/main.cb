@@ -91,6 +91,7 @@ fn prepare(mut triangle_resources& resources) ! var {
 
     resources.program = rt::Program::Create();
     require_render();
+    if (resources.program == nullptr) raise std::error("Unable to create program");
     rt::Program::SetSource(resources.program, "main", &bytes[0], shader_byte_count(bytes));
     require_render();
     rt::Program::SetLayout(resources.program, &layout);
@@ -102,11 +103,13 @@ fn prepare(mut triangle_resources& resources) ! var {
     resources.binding = rt::Program::InputLocation(resources.program, &attributes[0],
                                                     Point::__rtsl_attribute_count);
     require_render();
+    if (resources.binding == nullptr) raise std::error("Shader vertex binding unavailable");
 
     resources.range.offset = 0;
     resources.range.size = #sizeof(Point[3]);
     resources.vertices = rt::Buffer::Create();
     require_render();
+    if (resources.vertices == nullptr) raise std::error("Unable to create vertex buffer");
     rt::Buffer::SetStorage(resources.vertices, rt_memory_type::host_memory, resources.range.size);
     require_render();
     mut u08* mapped = rt::Buffer::Map(resources.vertices, resources.range);
@@ -118,8 +121,10 @@ fn prepare(mut triangle_resources& resources) ! var {
 
     resources.queue = rt::Queue::Create(rt_queue_capability::graphics);
     require_render();
+    if (resources.queue == nullptr) raise std::error("Unable to create graphics queue");
     resources.commands = rt::CommandBuffer::Create();
     require_render();
+    if (resources.commands == nullptr) raise std::error("Unable to create command buffer");
 }
 
 fn draw_scene(amalgam::canvas& node, rt::command_buffer commands, std::math::rect bounds) {

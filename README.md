@@ -22,3 +22,17 @@ release omits the entire check module. The `release-tests` profile retains check
 
 The native desktop implementation presently targets Windows. See the review
 commit's verification evidence for the exact compiler and runtime checks.
+
+## Verification
+
+The framework's four same-target checks pass in Debug and optimized test
+profiles in a Linux-hosted Windows-ABI test environment. Release archive
+inspection confirms the test functions and helpers are absent. A native
+integration witness using the real application and checked desktop/backend
+test adapters executes the framework entry on a separate thread, creates and
+binds a window, consumes embedded shader bytes, records drawing, submits,
+presents, waits for the precise completion, and shuts down. Its runtime
+directory contains only the executable and test backend; the 1,308-byte
+embedded shader matches direct RTSL compiler output byte-for-byte.
+
+These tests do not establish native Windows/GPU rendering or visible pixels.

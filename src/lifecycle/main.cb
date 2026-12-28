@@ -12,13 +12,18 @@ import "platform.cb";
 import "../window/platform.cb";
 
 namespace amalgam::detail {
+    // Bind the application symbol at the process boundary. The platform and
+    // worker implementation only receive the typed callable.
+    using entry_function = (fn(std::span<std::string_view>) -> void | std::error
+        | std::allocation_failure | std::overflow)*;
+
     // Publication uses release/acquire; the join also guarantees the worker's
     // local application resources have completed destruction before teardown.
     mut u32 entry_finished = 0;
     mut i32 entry_status = 0;
 
-    fn run_entry(std::span<std::string_view> arguments) -> i32 {
-        amalgam::entry(arguments) ?? {
+    fn run_entry(entry_function callback, std::span<std::string_view> arguments) -> i32 {
+        callback(arguments) ?? {
             case void: yield;
             case std::error error: {
                 report_error(error.message);
@@ -36,19 +41,19 @@ namespace amalgam::detail {
         return 0;
     }
 
-    fn finish_application(std::span<std::string_view> arguments) {
-        entry_status = run_entry(arguments);
+    fn finish_application(entry_function callback, std::span<std::string_view> arguments) {
+        entry_status = run_entry(callback, arguments);
         std::atomic::store<u32>(@entry_finished, 1, std::atomic::order::release);
         wake_windows();
     }
 
-    fn serve_application(std::span<std::string_view> arguments)
+    fn serve_application(entry_function callback, std::span<std::string_view> arguments)
         -> i32 ! std::allocation_failure | std::overflow |
                  std::resource_exhausted | std::permission_denied | std::error {
         std::atomic::store<u32>(@entry_finished, 0, std::atomic::order::relaxed);
         entry_status = 0;
-        std::thread worker([arguments](std::stop_token token) {
-            finish_application(arguments);
+        std::thread worker([callback, arguments](std::stop_token token) {
+            finish_application(callback, arguments);
         });
 
         // The desktop's posted wake event is queued if completion or a request
@@ -70,21 +75,21 @@ namespace amalgam::detail {
         return entry_status;
     }
 
-    fn start_application(i32 argc, char** argv) -> i32 ! var {
+    fn start_application(entry_function callback, i32 argc, char** argv) -> i32 ! var {
         std::vector<std::string_view> arguments;
         std::string_view backend = "rt_vulkan";
         parse_arguments(argc, argv, @arguments, @backend);
 
         platform_session platform;
         @platform.start(backend);
-        i32 status = serve_application(std::span<std::string_view>(@arguments));
+        i32 status = serve_application(callback, std::span<std::string_view>(@arguments));
         if (!@platform.stop()) return 1;
         return status;
     }
 }
 
 fn main(i32 argc, char** argv) -> i32 {
-    return amalgam::detail::start_application(argc, argv) ?? {
+    return amalgam::detail::start_application(&amalgam::entry, argc, argv) ?? {
         case amalgam::detail::missing_graphics_backend: {
             amalgam::detail::report_error("--graphics requires a backend name");
             return 1;
