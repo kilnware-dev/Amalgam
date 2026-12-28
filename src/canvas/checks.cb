@@ -1,12 +1,12 @@
-include <std>;
-include <amalgam>;
+import "canvas.cb";
+import "layout.cb";
 
+import <rutile>;
 import <std::math>;
 import <std::error>;
 import <std::span>;
 import <std::string>;
 import <std::hash_map>;
-import <amalgam>;
 
 mut char[8] trace_ids;
 mut f32[8] trace_x;
@@ -15,8 +15,19 @@ mut bool[8] trace_down;
 mut usize trace_count;
 mut char consume_id;
 mut bool only_ascent;
+mut char[8] draw_ids;
+mut std::math::rect[8] draw_bounds;
+mut usize draw_count;
+mut bool wrong_buffer;
 
-fn receive(amalgam::canvas& node, std::math::pos<f32, 2> position, bool descending) -> bool {
+fn record_draw(amalgam::canvas& node, rt::command_buffer commands, std::math::rect bounds) {
+    if (commands != nullptr) wrong_buffer = true;
+    draw_ids[draw_count] = node.contents.data()[0];
+    draw_bounds[draw_count] = bounds;
+    ++draw_count;
+}
+
+fn receive(amalgam::canvas& node, std::math::pos2 position, bool descending) -> bool {
     char id = node.contents.data()[0];
     usize i = trace_count;
     trace_ids[i] = id;
@@ -29,19 +40,22 @@ fn receive(amalgam::canvas& node, std::math::pos<f32, 2> position, bool descendi
 
 fn close(f32 a, f32 b) -> bool { return a - b < 0.001 && b - a < 0.001; }
 
-export fn canvas_values_witness() -> i32 | std::allocation_failure | std::overflow {
+fn canvas_values_witness() -> i32 | std::allocation_failure | std::overflow {
     amalgam::canvas root;
     @root.contents.append("root") ?? void;
     @root.set_event(&receive);
+    @root.set_draw(&record_draw);
     {
         mut amalgam::canvas& panel = @root.add() ?? (mut amalgam::canvas&);
         @panel.contents.append("panel") ?? void;
         @panel.set_event(&receive);
+        @panel.set_draw(&record_draw);
         panel.desired = amalgam::layout(amalgam::length(10, 0.25), amalgam::length(5, 0.1),
                                         amalgam::length(-20, 1), amalgam::length(-10, 0.5));
         mut amalgam::canvas& button = @panel.add() ?? (mut amalgam::canvas&);
         @button.contents.append("button") ?? void;
         @button.set_event(&receive);
+        @button.set_draw(&record_draw);
         button.desired = amalgam::layout(amalgam::length(3, 0.5), amalgam::length(2, 0.25),
                                          amalgam::length(-4, 0.5), amalgam::length(10, 0));
         std::string key;
@@ -65,18 +79,26 @@ export fn canvas_values_witness() -> i32 | std::allocation_failure | std::overfl
     std::string_view color(value);
     if (!color.equals("red")) return 6;
 
-    std::math::rect<f32> viewport;
+    std::math::rect viewport;
     viewport.size.width = 200;
     viewport.size.height = 100;
     @root.resolve(viewport);
-    std::math::rect<f32> pb = panel.geometry();
-    std::math::rect<f32> bb = button.geometry();
+    std::math::rect pb = panel.geometry();
+    std::math::rect bb = button.geometry();
     if (!close(pb.position.x, 60) || !close(pb.position.y, 15) || !close(pb.size.width, 180) || !close(pb.size.height, 40)) return 7;
     if (!close(bb.position.x,93) || !close(bb.position.y,12) || !close(bb.size.width,86) || !close(bb.size.height,10)) return 8;
 
+    // This checks the actual typed command-buffer callback and traversal,
+    // not GPU execution. Draw callbacks receive the caller's handle unchanged.
+    root.draw(nullptr);
+    if (wrong_buffer || draw_count != 3 || draw_ids[0] != 'r' || draw_ids[1] != 'p' || draw_ids[2] != 'b') return 21;
+    if (!close(draw_bounds[1].position.x,60) || !close(draw_bounds[1].position.y,15)) return 22;
+    if (!close(draw_bounds[2].position.x,153) || !close(draw_bounds[2].position.y,27)) return 23;
+    if (!close(draw_bounds[2].size.width,86) || !close(draw_bounds[2].size.height,10)) return 24;
+
     usize[2] indices;
     std::span<usize> path(&indices[0], 2);
-    std::math::pos<f32, 2> position;
+    std::math::pos2 position;
     position.x = 160;
     position.y = 30;
     bool consumed = root.dispatch(path, position) ?? { case bool value: yield value; default: return 9; };
@@ -102,4 +124,24 @@ export fn canvas_values_witness() -> i32 | std::allocation_failure | std::overfl
     root.dispatch(path, position) ?? { case amalgam::invalid_path: yield; default: return 19; };
     if (trace_count != 0) return 20;
     return 0;
+}
+
+class canvas_check_failure {
+    i32 code;
+    fn canvas_check_failure(i32 code) : this.code = code {}
+}
+
+#["test"] fn canvas_values() -> void ! canvas_check_failure | std::allocation_failure | std::overflow {
+    // Reset static observation state so repeated invocations are independent.
+    trace_count = 0;
+    consume_id = (char)0;
+    only_ascent = false;
+    draw_count = 0;
+    wrong_buffer = false;
+    i32 code = canvas_values_witness() ?? {
+        case i32 status: yield status;
+        case std::allocation_failure error: raise error;
+        case std::overflow error: raise error;
+    };
+    if (code != 0) raise canvas_check_failure(code);
 }

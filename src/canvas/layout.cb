@@ -20,8 +20,8 @@ namespace amalgam {
         fn layout(length x, length y, length width, length height)
             : this.x = x, this.y = y, this.width = width, this.height = height {}
 
-        fn resolve(this, std::math::dim<f32, 2> extent) -> std::math::rect<f32> {
-            std::math::rect<f32> result;
+        fn resolve(this, std::math::dim2 extent) -> std::math::rect {
+            std::math::rect result;
             result.position.x = this.x.resolve(extent.width);
             result.position.y = this.y.resolve(extent.height);
             result.size.width = this.width.resolve(extent.width);

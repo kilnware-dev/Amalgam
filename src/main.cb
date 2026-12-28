@@ -4,6 +4,10 @@ include <rutile>;
 include "canvas/layout.cb";
 include "canvas/canvas.cb";
 
+meta if (concept { typename std::build::Tests; }) {
+    include "canvas/checks.cb";
+}
+
 module amalgam {
     import "canvas/layout.cb";
     import "canvas/canvas.cb";

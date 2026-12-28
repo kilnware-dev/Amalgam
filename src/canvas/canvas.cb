@@ -1,5 +1,7 @@
 import "layout.cb";
 
+import <rutile>;
+
 import <std::math>;
 import <std::vector>;
 import <std::string>;
@@ -26,9 +28,9 @@ namespace amalgam {
             return this.children.at(index);
         }
 
-        fn geometry(this) -> std::math::rect<f32> { return this.resolved; }
+        fn geometry(this) -> std::math::rect { return this.resolved; }
 
-        fn resolve(mut this, std::math::rect<f32> bounds) {
+        fn resolve(mut this, std::math::rect bounds) {
             this.resolved = bounds;
             mut canvas* nodes = @this.children.data();
             for (usize i = 0; i < this.children.size(); ++i) {
@@ -36,18 +38,38 @@ namespace amalgam {
             }
         }
 
-        fn set_event(mut this, (fn(canvas&, std::math::pos<f32, 2>, bool) -> bool)* handler) {
+        // The application owns the recording buffer and its frame lifetime.
+        fn set_draw(mut this, (fn(canvas&, rt::command_buffer, std::math::rect) -> void)* handler) {
+            this.on_draw = handler;
+        }
+
+        fn draw(this, rt::command_buffer command_buffer) {
+            std::math::pos2 origin;
+            this.draw_at(command_buffer, origin);
+        }
+
+        fn set_event(mut this, (fn(canvas&, std::math::pos2, bool) -> bool)* handler) {
             this.on_event = handler;
         }
 
         // The target path is an explicit sequence of child indices. Validate it
         // before any handler runs; no persistent parent or child pointers.
-        fn dispatch(this, std::span<usize> path, std::math::pos<f32, 2> position) -> bool | invalid_path {
+        fn dispatch(this, std::span<usize> path, std::math::pos2 position) -> bool | invalid_path {
             if (!this.valid_path(path, 0)) return invalid_path();
             return this.route(path, 0, position);
         }
 
       private:
+        fn draw_at(this, rt::command_buffer command_buffer, std::math::pos2 parent_origin) {
+            std::math::rect target = this.resolved;
+            target.position.x = target.position.x + parent_origin.x;
+            target.position.y = target.position.y + parent_origin.y;
+            if (this.on_draw != nullptr) this.on_draw(this, command_buffer, target);
+            for (usize i = 0; i < this.children.size(); ++i) {
+                this.children.data()[i].draw_at(command_buffer, target.position);
+            }
+        }
+
         fn valid_path(this, std::span<usize>& path, usize depth) -> bool {
             if (depth == path.size()) return true;
             usize index = path.data()[depth];
@@ -55,24 +77,25 @@ namespace amalgam {
             return this.children.data()[index].valid_path(path, depth + 1);
         }
 
-        fn invoke(this, std::math::pos<f32, 2> position, bool descending) -> bool {
+        fn invoke(this, std::math::pos2 position, bool descending) -> bool {
             if (this.on_event == nullptr) return false;
             return this.on_event(this, position, descending);
         }
 
-        fn route(this, std::span<usize>& path, usize depth, std::math::pos<f32, 2> position) -> bool {
+        fn route(this, std::span<usize>& path, usize depth, std::math::pos2 position) -> bool {
             if (this.invoke(position, true)) return true;
             if (depth == path.size()) return false;
             canvas& child = this.children.data()[path.data()[depth]];
-            std::math::pos<f32, 2> local;
+            std::math::pos2 local;
             local.x = position.x - child.resolved.position.x;
             local.y = position.y - child.resolved.position.y;
             if (child.route(path, depth + 1, local)) return true;
             return this.invoke(position, false);
         }
 
-        std::math::rect<f32> resolved;
+        std::math::rect resolved;
         std::vector<canvas> children;
-        (fn(canvas&, std::math::pos<f32, 2>, bool) -> bool)* on_event;
+        (fn(canvas&, std::math::pos2, bool) -> bool)* on_event;
+        (fn(canvas&, rt::command_buffer, std::math::rect) -> void)* on_draw;
     }
 }

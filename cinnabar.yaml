@@ -29,8 +29,13 @@ platforms:
 profiles:
   debug:
     optimization: O0
+    tests: true
   release:
     optimization: O2
+    tests: false
+  release-tests:
+    optimization: O2
+    tests: true
 
 providers:
   - type: directory
