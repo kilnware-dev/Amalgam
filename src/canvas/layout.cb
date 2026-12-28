@@ -1,0 +1,42 @@
+namespace amalgam {
+    // Percentage is stored as a fraction of the parent extent.
+    export class length {
+        f32 pixels;
+        f32 fraction;
+
+        fn length() {}
+        fn length(f32 pixels, f32 fraction)
+            : this.pixels = pixels, this.fraction = fraction {}
+
+        fn resolve(this, f32 parent_extent) -> f32 {
+            return this.pixels + this.fraction * parent_extent;
+        }
+    }
+
+    export class rectangle {
+        f32 x;
+        f32 y;
+        f32 width;
+        f32 height;
+
+        fn rectangle() {}
+        fn rectangle(f32 x, f32 y, f32 width, f32 height)
+            : this.x = x, this.y = y, this.width = width, this.height = height {}
+    }
+
+    export class layout {
+        length x;
+        length y;
+        length width;
+        length height;
+
+        fn layout() : this.width = length(0, 1), this.height = length(0, 1) {}
+        fn layout(length x, length y, length width, length height)
+            : this.x = x, this.y = y, this.width = width, this.height = height {}
+
+        fn resolve(this, f32 parent_width, f32 parent_height) -> rectangle {
+            return rectangle(this.x.resolve(parent_width), this.y.resolve(parent_height),
+                             this.width.resolve(parent_width), this.height.resolve(parent_height));
+        }
+    }
+}
