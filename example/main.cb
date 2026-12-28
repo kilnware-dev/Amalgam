@@ -1,7 +1,127 @@
-
+include <amalgam>;
 include <std>;
-import <std>;
+
+import <amalgam>;
+import <std::memory>;
+import <std::error>;
+
+// One deterministic example exercises a canvas tree without a window or a GPU.
+class trace {
+    i32[8] ids;
+    f32[8] xs;
+    f32[8] ys;
+    bool[8] down;
+    usize count;
+    i32 consume;
+    bool only_ascent;
+}
+
+class callback_data {
+    mut trace* events;
+    mut trace* draws;
+    i32 id;
+    fn callback_data(mut trace* events, mut trace* draws, i32 id)
+        : this.events = events, this.draws = draws, this.id = id {}
+}
+
+fn receive(mut void* data, amalgam::pointer_event event, bool descending) -> bool {
+    mut callback_data* state = (mut callback_data*)data;
+    mut trace* output = state->events;
+    usize i = output->count;
+    output->ids[i] = state->id;
+    output->xs[i] = event.x;
+    output->ys[i] = event.y;
+    output->down[i] = descending;
+    output->count = i + 1;
+    return state->id == output->consume && (!output->only_ascent || !descending);
+}
+
+fn record_draw(mut void* data, amalgam::rectangle bounds) {
+    mut callback_data* state = (mut callback_data*)data;
+    mut trace* output = state->draws;
+    usize i = output->count;
+    output->ids[i] = state->id;
+    output->xs[i] = bounds.width;
+    output->ys[i] = bounds.height;
+    output->down[i] = bounds.x == 0 && bounds.y == 0;
+    output->count = i + 1;
+}
+
+fn bind(mut amalgam::canvas* node, mut callback_data* data) {
+    @node->set_data((mut void*)data);
+    @node->set_event_handler(&receive);
+    @node->set_draw_handler(&record_draw);
+}
+
+fn close(f32 a, f32 b) -> bool { return a - b < 0.001 && b - a < 0.001; }
 
 fn main(i32 argc, char** argv) -> i32 {
-	return 1;
+    trace events;
+    trace draws;
+    callback_data root_data(&events, &draws, 1);
+    callback_data panel_data(&events, &draws, 2);
+    callback_data button_data(&events, &draws, 3);
+
+    var root = amalgam::canvas::create() ?? { case std::unique<amalgam::canvas> value: yield $value; default: return 100; };
+    var panel = amalgam::canvas::create() ?? { case std::unique<amalgam::canvas> value: yield $value; default: return 101; };
+    var button = amalgam::canvas::create() ?? { case std::unique<amalgam::canvas> value: yield $value; default: return 102; };
+
+    mut amalgam::canvas* r = @root.get();
+    mut amalgam::canvas* p = @panel.get();
+    mut amalgam::canvas* b = @button.get();
+    bind(r, &root_data);
+    bind(p, &panel_data);
+    bind(b, &button_data);
+
+    @p->set_layout(amalgam::layout(amalgam::length(10, 0.25), amalgam::length(5, 0.1),
+                                  amalgam::length(-20, 1), amalgam::length(-10, 0.5)));
+    @b->set_layout(amalgam::layout(amalgam::length(3, 0.5), amalgam::length(2, 0.25),
+                                  amalgam::length(-4, 0.5), amalgam::length(10, 0)));
+    @r->append(@panel) ?? { case void: yield; default: return 103; };
+    @p->append(@button) ?? { case void: yield; default: return 104; };
+    if (panel.get() != nullptr || button.get() != nullptr || p->parent_node() != r || b->parent_node() != p) return 1;
+
+    @r->resolve_layout(200, 100);
+    amalgam::rectangle pb = p->bounds();
+    amalgam::rectangle bb = b->bounds();
+    if (!close(pb.x, 60) || !close(pb.y, 15) || !close(pb.width, 180) || !close(pb.height, 40)) return 2;
+    if (!close(bb.x, 93) || !close(bb.y, 12) || !close(bb.width, 86) || !close(bb.height, 10)) return 3;
+
+    r->draw();
+    if (draws.count != 3 || draws.ids[0] != 1 || draws.ids[1] != 2 || draws.ids[2] != 3) return 4;
+    if (!draws.down[0] || !draws.down[1] || !draws.down[2] || !close(draws.xs[1], 180) || !close(draws.ys[2], 10)) return 5;
+
+    amalgam::pointer_event event(160, 30);
+    bool consumed = @r->dispatch(b, event) ?? { case bool value: yield value; default: return 105; };
+    if (consumed || events.count != 5) return 6;
+    if (events.ids[0] != 1 || events.ids[1] != 2 || events.ids[2] != 3 || events.ids[3] != 2 || events.ids[4] != 1) return 7;
+    if (!events.down[0] || !events.down[1] || !events.down[2] || events.down[3] || events.down[4]) return 8;
+    if (!close(events.xs[0],160) || !close(events.ys[0],30) || !close(events.xs[1],100) || !close(events.ys[1],15)) return 9;
+    if (!close(events.xs[2],7) || !close(events.ys[2],3) || !close(events.xs[3],100) || !close(events.ys[4],30)) return 10;
+
+    events.count = 0;
+    events.consume = 3;
+    consumed = @r->dispatch(b, event) ?? { case bool value: yield value; default: return 106; };
+    if (!consumed || events.count != 3) return 11;
+    events.count = 0;
+    events.consume = 2;
+    events.only_ascent = true;
+    consumed = @r->dispatch(b, event) ?? { case bool value: yield value; default: return 107; };
+    if (!consumed || events.count != 4) return 12;
+
+    // A descendant cannot acquire its own ancestor; failure leaves the root owner intact.
+    @b->append(@root) ?? { case amalgam::invalid_child: yield; default: return 13; };
+    if (root.get() != r) return 14;
+    for (usize i = 0; i < 32; ++i) {
+        var sibling = amalgam::canvas::create() ?? { case std::unique<amalgam::canvas> value: yield $value; default: return 108; };
+        @r->append(@sibling) ?? { case void: yield; default: return 109; };
+    }
+    if (r->child_at(0) != p || p->child_at(0) != b || p->parent_node() != r) return 15;
+
+    // A target outside this tree is invalid, and must not reach any handler.
+    var other = amalgam::canvas::create() ?? { case std::unique<amalgam::canvas> value: yield $value; default: return 110; };
+    events.count = 0;
+    @r->dispatch(@other.get(), event) ?? { case amalgam::invalid_child: yield; default: return 16; };
+    if (events.count != 0) return 17;
+    return 0;
 }
